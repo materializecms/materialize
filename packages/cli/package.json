@@ -22,7 +22,7 @@
     "@materializecms/core": "0.10.1",
     "@materializecms/db": "0.10.1",
     "@materializecms/server": "0.10.1",
-    "@modelcontextprotocol/sdk": "1.32.2"
+    "@modelcontextprotocol/sdk": "1.32.3"
   },
   "peerDependencies": {
     "astro": "^7.0.0"
