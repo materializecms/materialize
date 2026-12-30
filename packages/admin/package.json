@@ -1,6 +1,6 @@
 {
   "name": "@materializecms/admin",
-  "version": "0.10.1",
+  "version": "0.11.0",
   "description": "Materialize's prebuilt admin panel: content, visual canvas editor, media, settings.",
   "type": "module",
   "license": "MIT",
@@ -21,7 +21,7 @@
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "@materializecms/core": "0.10.1",
+    "@materializecms/core": "0.11.0",
     "qrcode-generator": "2.0.4"
   },
   "devDependencies": {
@@ -48,6 +48,6 @@
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "tailwindcss": "4.3.3",
-    "vite": "8.3.5"
+    "vite": "8.3.8"
   }
 }

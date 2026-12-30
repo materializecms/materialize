@@ -537,7 +537,13 @@ export function normalizePath(path: string): string {
       .trim()
       .replace(/^https?:\/\/[^/]+/, '')
       .split(/[?#]/)[0] ?? ''
-  return `/${p.replace(/^\/+|\/+$/g, '')}`
+  // By hand: a pattern for the slashes at the end takes forever on an address made of slashes, and
+  // visitors write these addresses.
+  let start = 0
+  let end = p.length
+  while (start < end && p[start] === '/') start++
+  while (end > start && p[end - 1] === '/') end--
+  return `/${p.slice(start, end)}`
 }
 
 /** Where an address redirects to, following chains (a → b → c) without looping. */

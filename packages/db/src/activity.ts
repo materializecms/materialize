@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { and, count, desc, eq, getTableColumns, gt, like, lt, or, sql } from 'drizzle-orm'
 import type { Db } from './database.ts'
+import { rows as rowsOf } from './limits.ts'
 import { activity, apiTokens, loginAttempts } from './tables.ts'
 
 export interface ActivityEntry {
@@ -25,7 +26,14 @@ export function createActivityStore(db: Db) {
   let writes = 0
   return {
     async record(entry: Omit<ActivityEntry, 'id' | 'at' | 'seq'>): Promise<void> {
-      await db.insert(activity).values({ id: randomUUID(), at: new Date(), ...entry })
+      await db.insert(activity).values({
+        id: randomUUID(),
+        at: new Date(),
+        ...entry,
+        // Whoever fails to sign in writes these too: a line of the log stays a line.
+        target: entry.target.slice(0, 300),
+        userName: entry.userName.slice(0, 200),
+      })
       // Now and then, the oldest entries go.
       if (++writes % 500 === 1) await db.delete(activity).where(lt(activity.at, new Date(Date.now() - KEEP_MS)))
     },
@@ -45,7 +53,7 @@ export function createActivityStore(db: Db) {
           ),
         )
         .orderBy(desc(sql`rowid`))
-        .limit(Math.min(options.limit ?? 50, 200))
+        .limit(rowsOf(options.limit, 50))
       return rows.map((r) => ({ ...r, detail: r.detail ?? null, ip: r.ip ?? null, userId: r.userId ?? null }))
     },
 

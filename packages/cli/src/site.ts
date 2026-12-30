@@ -22,19 +22,33 @@ export type Handler = (req: IncomingMessage, res: ServerResponse) => void | Prom
 export const PRIVATE_DEV_FILES =
   /(?:^|\/)(?:(?:materialize|astro)\.config\.[cm]?[jt]s|package(?:-lock)?\.json|tsconfig\.json|\.env(?:\.[^/]*)?)$|(?:^|\/)\.(?:materialize|git)(?:\/|$)/i
 
+/** The same files as a module may name them, without the extension. A page can be called /package. */
+const PRIVATE_MODULES = /(?:^|\/)(?:(?:materialize|astro)\.config|package(?:-lock)?|tsconfig)$/i
+
 /**
  * What the dev server answers before Vite sees a request: 400 to a malformed address (Astro would
  * log a URI error and answer 500), 404 to a private file, nothing for everything else.
  */
 export function devGuard(url: string | undefined): 400 | 404 | null {
-  const path = (url ?? '/').split(/[?#]/)[0] ?? '/'
+  const asked = url ?? '/'
+  const path = asked.split(/[?#]/)[0] ?? '/'
   let decoded: string
   try {
     decoded = decodeURIComponent(path)
   } catch {
     return 400
   }
-  return PRIVATE_DEV_FILES.test(decoded.replace(/\/{2,}/g, '/')) ? 404 : null
+  // Vite undoes the encoding once more, and its own marks ("?import", "?raw") may be written encoded.
+  try {
+    decoded = decodeURIComponent(decoded)
+  } catch {}
+  const clean = (decoded.split(/[?#\0]/)[0] ?? '/').replace(/[\\/]+/g, '/').replace(/(.)\/$/, '$1')
+  if (PRIVATE_DEV_FILES.test(clean)) return 404
+  // Asked as a module, a file is found without its extension too: /materialize.config?import.
+  const asModule = /[?&](?:import|raw|url|inline|worker|sharedworker|html-proxy)\b/i.test(
+    asked.replace(/%3f/gi, '?').replace(/%26/g, '&'),
+  )
+  return asModule && PRIVATE_MODULES.test(clean) ? 404 : null
 }
 
 /** The address Astro's dev server listens on: the CMS's own, so hot reload answers wherever the page was opened. */
@@ -58,7 +72,22 @@ export async function startDevSite(
     server: { port, host: devSiteHost(host) },
     vite: {
       // No ws.host: the browser connects to the address it opened the page at, on Astro's port.
-      server: { ws: { clientPort: port } },
+      server: {
+        ws: { clientPort: port },
+        // Vite's own refusal, behind the guard below: the first four are its defaults, which a list replaces.
+        fs: {
+          deny: [
+            '.env',
+            '.env.*',
+            '*.{crt,pem}',
+            '**/.git/**',
+            '**/.materialize/**',
+            'materialize.config.*',
+            'astro.config.*',
+            'package-lock.json',
+          ],
+        },
+      },
       plugins: [
         {
           name: 'materialize:dev-guard',

@@ -133,6 +133,10 @@ export function createFonts(dir: string) {
       }
     },
 
+    /** True when a font (or one file of it) is already here: nothing to download. */
+    has: async (id: string, file?: string): Promise<boolean> =>
+      !!(await stat(file ? join(dir, id, file) : join(dir, `${id}.json`)).catch(() => null)),
+
     /** @font-face rules pointing at /fonts/<id>/…, for the Latin subsets and every weight. */
     async css(id: string): Promise<string> {
       const d = await detail(id)

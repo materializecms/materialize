@@ -15,9 +15,13 @@ if (Astro.request.method !== 'POST') return new Response('Method not allowed', {
 const origin = Astro.request.headers.get('origin')
 const host = Astro.request.headers.get('host')
 if (origin && (!host || new URL(origin).host !== host)) return new Response('Forbidden', { status: 403 })
-const { auth } = await getRuntime()
+const { auth, settings } = await getRuntime()
 const token = Astro.cookies.get('mz_session')?.value
-if (!token || !(await auth.userForSession(token))) return new Response('Unauthorized', { status: 401 })
+const user = token ? await auth.userForSession(token) : null
+if (!user) return new Response('Unauthorized', { status: 401 })
+// Where the site requires a second step, someone still without one sees nothing of the drafts.
+const security = await settings?.get<{ requireTwoFactor?: boolean }>('security')
+if (security?.requireTwoFactor && !user.twoFactor && !user.passkeys) return new Response('Forbidden', { status: 403 })
 
 const body = (await Astro.request.json()) as { collection: string; locale: string; data: Record<string, unknown> }
 ;(Astro.locals as { materializePreview?: boolean }).materializePreview = true

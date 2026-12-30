@@ -312,12 +312,19 @@ export function siteTools(call: ApiCall): SiteTool[] {
  * The editor's assistant: the site tools that make sense next to the open page (no publishing:
  * the editor has its own button), and page tools working on the page as the editor holds it.
  */
-export function assistantTools(call: ApiCall, page: { nodes: PageNode[] }, brand: string): SiteTool[] {
+export function assistantTools(
+  call: ApiCall,
+  page: { nodes: PageNode[] },
+  brand: string,
+  /** Refuses (with a ToolError) changes the assistant may not make. */
+  check: (nodes: PageNode[]) => void = () => {},
+): SiteTool[] {
   let schema: Schema | null = null
   const getSchema = async () => (schema ??= await call<Schema>('GET', '/api/schema'))
   const source = async (): Promise<PageSource> => ({
     load: async () => page.nodes,
     save: async (nodes) => {
+      check(nodes)
       page.nodes = nodes
     },
   })

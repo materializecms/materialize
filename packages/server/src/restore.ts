@@ -1,10 +1,10 @@
 import { createWriteStream } from 'node:fs'
-import { mkdir, rename, rm } from 'node:fs/promises'
+import { chmod, mkdir, rename, rm, stat } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { newer } from '@materializecms/core/updates'
-import { openDatabase } from '@materializecms/db'
+import { type Database, openDatabase } from '@materializecms/db'
 import { extractTarGz, inspectTarGz } from './archive.ts'
 import { t } from './t.ts'
 
@@ -99,7 +99,7 @@ export async function checkArchive(
 /** Saves an uploaded archive to disk as it arrives, never whole in memory; stops past `max` bytes. */
 export async function receiveArchive(body: ReadableStream<Uint8Array> | null, path: string, max: number) {
   if (!body) throw new ArchiveError(t('Nessun file ricevuto'))
-  await mkdir(dirname(path), { recursive: true })
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 })
   let size = 0
   const limit = new Transform({
     transform(chunk: Buffer, _enc, done) {
@@ -109,7 +109,7 @@ export async function receiveArchive(body: ReadableStream<Uint8Array> | null, pa
     },
   })
   try {
-    await pipeline(Readable.fromWeb(body as never), limit, createWriteStream(path))
+    await pipeline(Readable.fromWeb(body as never), limit, createWriteStream(path, { mode: 0o600 }))
   } catch (error) {
     await rm(path, { force: true })
     if (error instanceof ArchiveError) throw error
@@ -118,38 +118,92 @@ export async function receiveArchive(body: ReadableStream<Uint8Array> | null, pa
   return size
 }
 
+/** Everything in the file itself, nothing left in the write-ahead one; then closed. */
+async function settle(database: Database): Promise<void> {
+  try {
+    const [row] = (await database.client.execute('PRAGMA wal_checkpoint(TRUNCATE)')).rows
+    if (Number(row?.busy ?? 0)) throw new Error(t('Il database è in uso da un altro programma: chiudilo e riprova.'))
+  } finally {
+    database.close()
+  }
+}
+
+const leftovers = async (db: string) => {
+  for (const end of ['-wal', '-shm']) await rm(`${db}${end}`, { force: true })
+}
+
 /**
- * Puts an archive in place: the current database is saved among the backups first
- * (…-prima-del-ripristino), so even this can be undone. The database must not be open.
+ * Puts a database in place of the site's. The current one is saved among the backups first
+ * (…-prima-del-ripristino), so even this can be undone; the new one is written beside it, opened,
+ * brought up to date and checked, and takes its name only at the very end. Whatever stops this
+ * before then (a full disk, a broken file, the power) leaves the site as it was. The database must
+ * not be open. `write` puts the new one at the path it is given, or returns false to change nothing.
  */
+export async function replaceDatabase(
+  url: string,
+  write: (path: string) => Promise<boolean>,
+): Promise<{ db: string; kept: string }> {
+  const db = resolve(url.slice('file:'.length))
+  const backups = join(dirname(db), 'backups')
+  await mkdir(backups, { recursive: true, mode: 0o700 })
+  const p = (n: number) => String(n).padStart(2, '0')
+  const d = new Date()
+  const name = `content-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}-prima-del-ripristino`
+  let kept = join(backups, `${name}.db`)
+  // Two in the same second keep both.
+  for (let i = 2; await stat(kept).catch(() => null); i++) kept = join(backups, `${name}-${i}.db`)
+  // Made by SQLite, which also reads what is still in the write-ahead file.
+  const current = await openDatabase({ url: `file:${db}` })
+  try {
+    await current.client.execute({ sql: 'VACUUM INTO ?', args: [kept] })
+    await chmod(kept, 0o600)
+  } catch (error) {
+    current.close()
+    throw error
+  }
+  await settle(current)
+
+  const next = `${db}.nuovo`
+  try {
+    await rm(next, { force: true })
+    await leftovers(next)
+    if (await write(next)) {
+      const fresh = await openDatabase({ url: `file:${next}`, existing: true }).catch((error) => {
+        console.error('Materialize: the database to restore cannot be opened', error)
+        throw new ArchiveError(t('Il database da ripristinare è rovinato, o non è di Materialize.'))
+      })
+      const sound = await fresh.client.execute('PRAGMA quick_check(1)').catch(() => null)
+      await settle(fresh)
+      if (sound?.rows[0]?.quick_check !== 'ok')
+        throw new ArchiveError(t('Il database da ripristinare è rovinato, o non è di Materialize.'))
+      await leftovers(db)
+      await rename(next, db)
+    }
+  } finally {
+    await rm(next, { force: true })
+    await leftovers(next)
+  }
+  return { db, kept }
+}
+
+/** Puts an archive in place: the files first, the database last (see `replaceDatabase`). */
 export async function applyArchive(options: {
   file: string
   database: { url: string; authToken?: string }
   mediaDir: string
 }): Promise<{ kept: string | null; written: string[] }> {
-  const local = options.database.url.startsWith('file:')
-  const db = local ? resolve(options.database.url.slice('file:'.length)) : null
-  let kept: string | null = null
-  if (db) {
-    const backups = join(dirname(db), 'backups')
-    await mkdir(backups, { recursive: true })
-    const p = (n: number) => String(n).padStart(2, '0')
-    const d = new Date()
-    kept = join(
-      backups,
-      `content-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}-prima-del-ripristino.db`,
+  let written: string[] = []
+  const extract = async (db: string | null) => {
+    written = await extractTarGz(resolve(options.file), (name) =>
+      archivePlace(name, { db, media: resolve(options.mediaDir) }),
     )
-    // Made by SQLite, which also reads what is still in the write-ahead file.
-    const current = await openDatabase(options.database)
-    await current.client.execute({ sql: 'VACUUM INTO ?', args: [kept] })
-    current.close()
-    // The write-ahead files belong to the old database.
-    await rm(`${db}-wal`, { force: true })
-    await rm(`${db}-shm`, { force: true })
+    return written.includes('content.db')
   }
-  const written = await extractTarGz(resolve(options.file), (name) =>
-    archivePlace(name, { db, media: resolve(options.mediaDir) }),
-  )
+  if (!options.database.url.startsWith('file:')) {
+    await extract(null)
+    return { kept: null, written }
+  }
+  const { kept } = await replaceDatabase(options.database.url, extract)
   return { kept, written }
 }
 

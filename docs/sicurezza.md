@@ -46,7 +46,11 @@ export default defineConfig({
 
 Impostazioni → Sicurezza avvisa in entrambi i casi.
 
-Ogni proxy aggiunge in fondo all'intestazione l'indirizzo che ha visto, e quello che viene prima lo può scrivere chiunque: Materialize lo legge da destra. Con un solo proxy (Docker con Caddy, il VPS, Nginx) basta `true`; con due proxy in fila, per esempio Cloudflare davanti a Caddy, indica `trustProxy: 2` (o `MATERIALIZE_TRUST_PROXY=2`).
+Ogni proxy aggiunge in fondo all'intestazione l'indirizzo che ha visto, e quello che viene prima lo può scrivere chiunque: Materialize lo legge da destra. Con un solo proxy (Docker con Caddy, il VPS, Nginx) basta `true`; con due proxy in fila, per esempio Cloudflare davanti a Caddy, è `2`, e a Caddy va detto di fidarsi di Cloudflare: vedi [Cloudflare](#3-cloudflare).
+
+L'ambiente del server viene prima della configurazione: dove c'è `MATERIALIZE_TRUST_PROXY` (Docker e lo script per VPS la mettono a `1`), `trustProxy` in `materialize.config.ts` non conta. Si cambia la variabile.
+
+Se il proxy lo configuri tu, fai ascoltare Materialize solo sul server stesso, così nessuno aggira il proxy chiamando la porta 4321: avvialo con `MATERIALIZE_HOST=127.0.0.1` nell'ambiente. Lo script per VPS lo fa già, e con Docker la porta non è aperta all'esterno.
 
 ### Nginx
 
@@ -94,7 +98,29 @@ Con il dominio su Cloudflare, il traffico passa dai suoi server prima di arrivar
 5. **Caching → Cache Rules**: escludi dalla cache `/admin*` e `/api*`. Materialize risponde già con `no-store`, ma una regola esplicita evita sorprese.
 6. Sul server, accetta connessioni solo da Cloudflare: [elenco degli indirizzi](https://www.cloudflare.com/ips/), nel firewall o nella configurazione di Nginx. Altrimenti si può aggirare Cloudflare chiamando direttamente l'indirizzo del server.
 
-Con Cloudflare davanti, in `materialize.config.ts` imposta `trustProxy: true`. Con Nginx dietro Cloudflare, invece di `$remote_addr` usa il modulo `real_ip` con gli indirizzi di Cloudflare e l'intestazione `CF-Connecting-IP`.
+Poi il server deve sapere chi sono i visitatori, altrimenti li scambia tutti per Cloudflare e pochi errori di chiunque fermano tutti. Dipende da cosa c'è tra Cloudflare e Materialize:
+
+- **Niente**: `trustProxy: true`.
+- **Docker, con il nostro `compose.yaml`**: due righe nel file `.env`, con gli [indirizzi di Cloudflare](https://www.cloudflare.com/ips/) separati da spazi, poi `docker compose up -d`:
+
+  ```bash
+  TRUSTED_PROXIES=173.245.48.0/20 103.21.244.0/22 …
+  MATERIALIZE_TRUST_PROXY=2
+  ```
+
+- **Lo script per VPS, o Caddy configurato da te**: in cima a `/etc/caddy/Caddyfile` aggiungi il blocco qui sotto, con tutti gli indirizzi di Cloudflare, poi `sudo systemctl reload caddy`. In `/etc/materialize/env` scrivi `MATERIALIZE_TRUST_PROXY=2`, poi `sudo systemctl restart materialize`.
+
+  ```caddy
+  {
+    servers {
+      trusted_proxies static 173.245.48.0/20 103.21.244.0/22 …
+    }
+  }
+  ```
+
+- **Nginx**: `trustProxy: true`, e invece di `$remote_addr` usa il modulo `real_ip` con gli indirizzi di Cloudflare e l'intestazione `CF-Connecting-IP`.
+
+Senza gli indirizzi di Cloudflare in Caddy, `2` da solo non basta: Caddy sostituisce quello che Cloudflare dice del visitatore con l'indirizzo di Cloudflare stesso.
 
 ## 4. Firewall del server
 
@@ -126,7 +152,7 @@ Ogni giorno il server salva nella cartella `backups`, accanto al database (per e
 
 Queste copie stanno sullo stesso server: se il server si rompe, si perdono con lui. La soluzione consigliata è la **copia fuori dal server**, in Impostazioni → Backup: ogni notte i backup vanno, cifrati, su uno spazio S3 compatibile o in una cartella WebDAV. Come attivarla e come rimettere i backup è spiegato nella [guida](guida/12-aggiornamenti-e-backup.md#copia-fuori-dal-server).
 
-C'è anche **Scarica tutto**: un unico archivio `.tar.gz` con il database, tutte le immagini originali e i caratteri. Si prepara mentre lo scarichi, quindi non occupa spazio sul server anche con molti GB. Tienine una copia altrove, per esempio sul tuo computer o in un cloud.
+C'è anche **Scarica tutto**: un unico archivio `.tar.gz` con il database, tutte le immagini originali e i caratteri. Come i singoli backup, chiede la tua password: dentro ci sono i messaggi dei visitatori, gli account e le chiavi dei servizi collegati. Si prepara mentre lo scarichi, quindi non occupa spazio sul server anche con molti GB. Tienine una copia altrove, per esempio sul tuo computer o in un cloud.
 
 In alternativa, una copia automatica da un altro computer:
 
@@ -151,28 +177,34 @@ Con un database ospitato (Turso, libSQL), i backup del database li fa il fornito
 
 ## 7. Aggiornamenti
 
-- **Aggiorna Materialize:** le correzioni di sicurezza arrivano con le nuove versioni.
-- **Controlla le dipendenze:** `npm run audit` cerca vulnerabilità note. Nel repository di Materialize lo fa anche GitHub ogni settimana (`.github/workflows/check.yml`), e Dependabot propone gli aggiornamenti.
-- **Aggiorna Node.js:** usa una versione ancora supportata (Materialize richiede Node 24 o superiore).
+- **Aggiorna Materialize:** le correzioni di sicurezza arrivano con le nuove versioni. Un aggiornamento dal pannello porta alla versione corretta anche Astro, Vite e gli altri pacchetti su cui si appoggia.
+- **Controlla le dipendenze:** `npm audit`, nella cartella del sito, cerca vulnerabilità note. Nel repository di Materialize lo fa anche GitHub ogni settimana (`.github/workflows/check.yml`), e Dependabot propone gli aggiornamenti.
+- **Aggiorna Node.js e Caddy:** Materialize richiede Node 24 o superiore, in una versione ancora supportata. Su un VPS installato con lo script si aggiornano da soli, insieme alle correzioni di sicurezza del sistema; se il tuo è stato installato prima della versione 0.11, rilancia una volta il comando di installazione. Con Docker, ogni tanto lancia `docker compose pull && docker compose up -d`: l'immagine viene ricostruita ogni settimana.
+
+Hai trovato una vulnerabilità in Materialize? [SECURITY.md](../SECURITY.md) spiega come segnalarla in privato.
 
 ## Cosa fa già Materialize
 
-| Protezione                                                                                                 | Dove                             |
-| ---------------------------------------------------------------------------------------------------------- | -------------------------------- |
-| Password cifrate con scrypt                                                                                | sempre                           |
-| Pausa dopo 5 errori per email e 20 per indirizzo, che raddoppia fino a un'ora                              | sempre, salvata nel database     |
-| Verifica in due passaggi (app di autenticazione) e codici di riserva                                       | Il tuo profilo → Sicurezza       |
-| Passkey (Face ID, Touch ID, Windows Hello, chiavi di sicurezza), legate all'indirizzo del sito             | Il tuo profilo → Sicurezza       |
-| Sessioni che scadono dopo 14 giorni di inattività, elenco dei dispositivi                                  | Il tuo profilo → Sicurezza       |
-| Avvisi per email: tentativi falliti, cambi di indirizzo, verifica disattivata                              | con l'email configurata          |
-| Regole del browser (CSP) sul pannello: niente script estranei, dati inviati solo al proprio server         | sempre                           |
-| Protezione CSRF, cookie di sessione `HttpOnly` e `SameSite`                                                | sempre                           |
-| Codice personalizzato solo dagli amministratori, in anteprima isolata                                      | sempre                           |
-| Script di statistica e marketing fermi fino al consenso del visitatore                                     | Impostazioni → Tracciamento      |
-| Immagini ricaricate e riconvertite; indirizzi interni bloccati quando si importa un'immagine da un URL     | sempre                           |
-| Pagine salvate ripulite prima di diventare HTML: niente script da tag, CSS, componenti o SVG               | sempre                           |
-| Webhook dei moduli solo verso indirizzi pubblici (`MATERIALIZE_PRIVATE_WEBHOOKS=1` per un servizio locale) | sempre                           |
-| Commenti dei visitatori: antispam senza CAPTCHA, approvazione prima di comparire, nessun IP salvato        | Impostazioni → Commenti          |
-| Limite di dimensione delle richieste e dei messaggi dei moduli per indirizzo                               | sempre                           |
-| Registro delle attività, conservato un anno                                                                | Impostazioni → Registro attività |
-| Backup giornalieri del database                                                                            | Impostazioni → Backup            |
+| Protezione                                                                                                                                        | Dove                             |
+| ------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
+| Password cifrate con scrypt                                                                                                                       | sempre                           |
+| Pausa dopo 5 errori su un'email dallo stesso indirizzo, 20 da un indirizzo su qualsiasi email, 50 su un'email da ovunque; raddoppia fino a un'ora | sempre, salvata nel database     |
+| Di nuovo la password per scaricare i backup, attivare i due passaggi, aggiungere o togliere una passkey                                           | sempre                           |
+| Una password nuova chiude le altre sessioni e revoca i token e i link già mandati                                                                 | sempre                           |
+| Verifica in due passaggi (app di autenticazione) e codici di riserva                                                                              | Il tuo profilo → Sicurezza       |
+| Passkey (Face ID, Touch ID, Windows Hello, chiavi di sicurezza), legate all'indirizzo del sito                                                    | Il tuo profilo → Sicurezza       |
+| Sessioni che scadono dopo 14 giorni di inattività, elenco dei dispositivi                                                                         | Il tuo profilo → Sicurezza       |
+| Avvisi per email: tentativi falliti, cambi di indirizzo, verifica disattivata                                                                     | con l'email configurata          |
+| Regole del browser (CSP) sul pannello: niente script estranei, dati inviati solo al proprio server                                                | sempre                           |
+| Protezione CSRF, cookie di sessione `HttpOnly` e `SameSite`                                                                                       | sempre                           |
+| Codice personalizzato solo dagli amministratori, a mano: non con un token né con l'AI                                                             | sempre                           |
+| Script di statistica e marketing fermi fino al consenso del visitatore                                                                            | Impostazioni → Tracciamento      |
+| Immagini ricaricate e riconvertite; indirizzi interni bloccati quando si importa un'immagine da un URL                                            | sempre                           |
+| Pagine salvate ripulite prima di diventare HTML: niente script da tag, CSS, componenti o SVG                                                      | sempre                           |
+| Webhook dei moduli solo verso indirizzi pubblici (`MATERIALIZE_PRIVATE_WEBHOOKS=1` per un servizio locale)                                        | sempre                           |
+| Commenti dei visitatori: antispam senza CAPTCHA, approvazione prima di comparire, nessun IP salvato                                               | Impostazioni → Commenti          |
+| Limite di dimensione delle richieste e dei messaggi dei moduli per indirizzo                                                                      | sempre                           |
+| Database, backup e allegati leggibili solo dall'utente che fa girare il server                                                                    | sempre                           |
+| Copie fuori dal server cifrate e legate al loro nome: una scambiata con un'altra viene rifiutata                                                  | Impostazioni → Backup            |
+| Registro delle attività, conservato un anno                                                                                                       | Impostazioni → Registro attività |
+| Backup giornalieri del database                                                                                                                   | Impostazioni → Backup            |

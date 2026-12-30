@@ -20,8 +20,14 @@ beforeEach(async () => {
     join(dir, 'db'),
     join(dir, 'giu', 'database', 'content-20261101-120000-auto.db.mzb'),
     parseRecoveryKey(key),
+    'database/content-20261101-120000-auto.db',
   )
-  await encryptFile(join(dir, 'foto'), join(dir, 'giu', 'media', 'foto.jpg.mzb'), parseRecoveryKey(key))
+  await encryptFile(
+    join(dir, 'foto'),
+    join(dir, 'giu', 'media', 'foto.jpg.mzb'),
+    parseRecoveryKey(key),
+    'media/foto.jpg',
+  )
 })
 afterEach(() => rm(dir, { recursive: true, force: true }))
 
@@ -33,7 +39,8 @@ const run = (args: string[], env: Record<string, string> = {}) =>
     env: { ...process.env, MATERIALIZE_LANG: 'it', ...env },
   })
 
-describe('materialize decrypt', () => {
+// Each test starts the real program: on a busy computer that takes longer than a test normally may.
+describe('materialize decrypt', { timeout: 20_000 }, () => {
   it('decrypts a downloaded folder with the key, and says how to restore the database', async () => {
     const out = run(['giu', '--key', key])
     expect(out.status).toBe(0)

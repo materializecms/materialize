@@ -1,8 +1,8 @@
 import { lookup as dnsLookup, type LookupAddress } from 'node:dns'
-import { request as httpRequest, type IncomingMessage } from 'node:http'
-import { request as httpsRequest } from 'node:https'
+import { Agent as HttpAgent, request as httpRequest, type IncomingMessage } from 'node:http'
+import { Agent as HttpsAgent, request as httpsRequest } from 'node:https'
 import { isIP, type LookupFunction } from 'node:net'
-import type { Readable } from 'node:stream'
+import { pipeline, type Readable, type Transform } from 'node:stream'
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib'
 import { t } from './t.ts'
 
@@ -105,6 +105,19 @@ export function isPrivate(address: string): boolean {
   )
 }
 
+/**
+ * Link-local addresses and the ones where cloud providers hand out a server's own credentials:
+ * never a site, not even on someone's own network, so refused whatever is allowed.
+ */
+export function isInternalService(address: string): boolean {
+  const g = ipv6Groups(address)
+  const mapped = g?.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff ? v4Of(g[6] ?? 0, g[7] ?? 0) : null
+  const v4 = ipv4Parts(address) ?? mapped
+  if (v4) return (v4[0] === 169 && v4[1] === 254) || v4.join('.') === '100.100.100.200'
+  if (!g) return true
+  return ((g[0] ?? 0) & 0xffc0) === 0xfe80 || (g[0] === 0xfd00 && g[1] === 0xec2)
+}
+
 export interface RemoteResponse {
   status: number
   headers: Headers
@@ -118,7 +131,11 @@ export interface RemoteResponse {
 export interface RemoteOptions {
   max: number
   headers?: Record<string, string>
-  allowPrivate?: boolean
+  /**
+   * Addresses on this machine or its network: `true` allows them all, a host ("192.168.1.5:8080",
+   * as in `URL.host`) only that one, so a page there cannot send the server to its neighbours.
+   */
+  allowPrivate?: boolean | string
   timeout?: number
   method?: 'GET' | 'POST'
   body?: string
@@ -127,20 +144,43 @@ export interface RemoteOptions {
 }
 
 /**
- * Resolves a name and refuses it when any of its addresses is private: run by the connection
+ * Resolves a name and refuses it when any of its addresses is `refused`: run by the connection
  * itself, so the address checked is the one connected to (a name cannot answer with a public
  * address to the check and a private one a moment later).
  */
-const publicLookup: LookupFunction = (hostname, options, callback) => {
-  dnsLookup(hostname, { ...options, all: true }, (error, found: LookupAddress[]) => {
-    if (error) return callback(error, '', 0)
-    if (!found.length || found.some((a) => isPrivate(a.address)))
-      return callback(new RemoteError(t('Questo indirizzo non è pubblico'), 'private'), '', 0)
-    if (options.all) return callback(null, found)
-    const first = found[0] as LookupAddress
-    callback(null, first.address, first.family)
-  })
+const lookupUnless =
+  (refused: (address: string) => boolean): LookupFunction =>
+  (hostname, options, callback) => {
+    dnsLookup(hostname, { ...options, all: true }, (error, found: LookupAddress[]) => {
+      if (error) return callback(error, '', 0)
+      if (!found.length || found.some((a) => refused(a.address)))
+        return callback(new RemoteError(t('Questo indirizzo non è pubblico'), 'private'), '', 0)
+      if (options.all) return callback(null, found)
+      const first = found[0] as LookupAddress
+      callback(null, first.address, first.family)
+    })
+  }
+
+/**
+ * Connections left open are used again by later requests to the same name, which are not looked up
+ * again: the two kinds never share them, or a request that must stay public could travel on one
+ * opened towards the local network.
+ */
+const connections = {
+  public: {
+    refused: isPrivate,
+    lookup: lookupUnless(isPrivate),
+    http: new HttpAgent({ keepAlive: true, timeout: 5000 }),
+    https: new HttpsAgent({ keepAlive: true, timeout: 5000 }),
+  },
+  local: {
+    refused: isInternalService,
+    lookup: lookupUnless(isInternalService),
+    http: new HttpAgent({ keepAlive: true, timeout: 5000 }),
+    https: new HttpsAgent({ keepAlive: true, timeout: 5000 }),
+  },
 }
+type Connections = (typeof connections)['public']
 
 /** Turns Node's response headers into the Headers callers read. */
 function headersOf(res: IncomingMessage): Headers {
@@ -153,15 +193,22 @@ function headersOf(res: IncomingMessage): Headers {
 }
 
 /** One request, one answer: no redirects followed here. */
-function send(url: URL, options: RemoteOptions, headers: Record<string, string> | undefined): Promise<IncomingMessage> {
+function send(
+  url: URL,
+  options: RemoteOptions,
+  via: Connections,
+  headers: Record<string, string> | undefined,
+): Promise<IncomingMessage> {
   return new Promise((resolve, reject) => {
-    const req = (url.protocol === 'https:' ? httpsRequest : httpRequest)(url, {
+    const secure = url.protocol === 'https:'
+    const req = (secure ? httpsRequest : httpRequest)(url, {
       method: options.method ?? 'GET',
+      agent: secure ? via.https : via.http,
+      lookup: via.lookup,
       headers: {
         ...headers,
         ...(options.body !== undefined ? { 'content-length': String(Buffer.byteLength(options.body)) } : {}),
       },
-      ...(options.allowPrivate ? {} : { lookup: publicLookup }),
       signal: AbortSignal.timeout(options.timeout ?? 15_000),
     })
     req.on('response', resolve)
@@ -173,16 +220,29 @@ function send(url: URL, options: RemoteOptions, headers: Record<string, string> 
 /** The body as sent, uncompressed when the server compressed it anyway. */
 function decoded(res: IncomingMessage): Readable {
   const encoding = (res.headers['content-encoding'] ?? '').toLowerCase().trim()
-  if (encoding === 'gzip' || encoding === 'x-gzip') return res.pipe(createGunzip())
-  if (encoding === 'deflate') return res.pipe(createInflate())
-  if (encoding === 'br') return res.pipe(createBrotliDecompress())
+  // An answer that stops halfway ends the reading with its error, instead of leaving it waiting.
+  const through = (stream: Transform) => pipeline(res, stream, () => {})
+  if (encoding === 'gzip' || encoding === 'x-gzip') return through(createGunzip())
+  if (encoding === 'deflate') return through(createInflate())
+  if (encoding === 'br') return through(createBrotliDecompress())
   return res
+}
+
+/** The file name at the end of an address, also when it is written in a broken way. */
+function nameIn(url: URL): string {
+  const last = url.pathname.split('/').pop() || 'immagine'
+  try {
+    return decodeURIComponent(last)
+  } catch {
+    return last
+  }
 }
 
 /**
  * Fetches from the web: http(s) only, redirects checked one by one, at most `max` bytes. Addresses
  * on this machine or its network are refused, unless `allowPrivate` (an administrator importing
- * from a WordPress on their own network), and checked when connecting, not before. Headers are
+ * from a WordPress on their own network), and checked when connecting, not before; the ones in
+ * `isInternalService` always are. Headers are
  * sent to the first host only.
  */
 export async function remoteFetch(url: string, options: RemoteOptions): Promise<RemoteResponse> {
@@ -194,11 +254,12 @@ export async function remoteFetch(url: string, options: RemoteOptions): Promise<
       throw new RemoteError(t('Solo indirizzi http e https'))
     // An address written as numbers never goes through the lookup: it is checked here.
     const host = current.hostname.replace(/^\[|\]$/g, '')
-    if (!options.allowPrivate && isIP(host) && isPrivate(host))
-      throw new RemoteError(t('Questo indirizzo non è pubblico'), 'private')
+    const local = options.allowPrivate === true || options.allowPrivate === current.host
+    const via = connections[local ? 'local' : 'public']
+    if (isIP(host) && via.refused(host)) throw new RemoteError(t('Questo indirizzo non è pubblico'), 'private')
     let res: IncomingMessage
     try {
-      res = await send(current, options, current.origin === origin ? options.headers : undefined)
+      res = await send(current, options, via, current.origin === origin ? options.headers : undefined)
     } catch (error) {
       // The refusal from the lookup may come back wrapped by the connection: said the same way.
       if (error instanceof RemoteError) throw error
@@ -234,8 +295,14 @@ export async function remoteFetch(url: string, options: RemoteOptions): Promise<
         res.destroy()
       }
     }
-    const name = decodeURIComponent(current.pathname.split('/').pop() || 'immagine')
-    return { status, headers: headersOf(res), bytes: Buffer.concat(chunks), type, name, url: current.href }
+    return {
+      status,
+      headers: headersOf(res),
+      bytes: Buffer.concat(chunks),
+      type,
+      name: nameIn(current),
+      url: current.href,
+    }
   }
   throw new RemoteError(t('Troppi reindirizzamenti'))
 }

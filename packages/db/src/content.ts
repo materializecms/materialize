@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { and, asc, count, desc, eq, inArray, isNotNull, like, or, sql } from 'drizzle-orm'
 import type { Db } from './database.ts'
+import { from, rows as rowsOf } from './limits.ts'
 import { documents, revisions } from './tables.ts'
 
 export type DocumentStatus = 'draft' | 'published' | 'changed'
@@ -182,8 +183,8 @@ export function createContentStore(db: Db) {
         .from(documents)
         .where(where)
         .orderBy(desc(documents.updatedAt))
-        .limit(Math.min(options.limit ?? 50, 200))
-        .offset(options.offset ?? 0)
+        .limit(rowsOf(options.limit, 50))
+        .offset(from(options.offset))
       const [totalRow] = await db.select({ n: count() }).from(documents).where(where)
       const groups = await groupsOf(rows)
       return {

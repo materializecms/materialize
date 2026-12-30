@@ -46,7 +46,11 @@ export default defineConfig({
 
 Settings → Security warns you in both cases.
 
-Each proxy adds the address it saw at the end of the header, and whatever comes before can be written by anyone: Materialize reads it from the right. With one proxy (Docker with Caddy, the VPS, Nginx) `true` is enough; with two proxies in a row, for example Cloudflare in front of Caddy, set `trustProxy: 2` (or `MATERIALIZE_TRUST_PROXY=2`).
+Each proxy adds the address it saw at the end of the header, and whatever comes before can be written by anyone: Materialize reads it from the right. With one proxy (Docker with Caddy, the VPS, Nginx) `true` is enough; with two proxies in a row, for example Cloudflare in front of Caddy, it's `2`, and Caddy has to be told to trust Cloudflare: see [Cloudflare](#3-cloudflare).
+
+The server's environment comes before the configuration: where `MATERIALIZE_TRUST_PROXY` is set (Docker and the VPS script set it to `1`), `trustProxy` in `materialize.config.ts` counts for nothing. Change the variable.
+
+If you set up the proxy yourself, have Materialize listen only on the server itself, so nobody gets around the proxy by calling port 4321: start it with `MATERIALIZE_HOST=127.0.0.1` in the environment. The VPS script already does it, and with Docker the port isn't open to the outside.
 
 ### Nginx
 
@@ -94,7 +98,29 @@ With the domain on Cloudflare, traffic goes through its servers before reaching 
 5. **Caching → Cache Rules**: exclude `/admin*` and `/api*` from the cache. Materialize already answers with `no-store`, but an explicit rule avoids surprises.
 6. On the server, accept connections from Cloudflare only: [list of addresses](https://www.cloudflare.com/ips/), in the firewall or in the Nginx configuration. Otherwise anyone can get around Cloudflare by calling the server's address directly.
 
-With Cloudflare in front, set `trustProxy: true` in `materialize.config.ts`. With Nginx behind Cloudflare, instead of `$remote_addr` use the `real_ip` module with Cloudflare's addresses and the `CF-Connecting-IP` header.
+Then the server has to know who the visitors are, otherwise it takes them all for Cloudflare and a few mistakes by anyone pause everyone. It depends on what sits between Cloudflare and Materialize:
+
+- **Nothing**: `trustProxy: true`.
+- **Docker, with our `compose.yaml`**: two lines in the `.env` file, with [Cloudflare's addresses](https://www.cloudflare.com/ips/) separated by spaces, then `docker compose up -d`:
+
+  ```bash
+  TRUSTED_PROXIES=173.245.48.0/20 103.21.244.0/22 …
+  MATERIALIZE_TRUST_PROXY=2
+  ```
+
+- **The VPS script, or Caddy set up by you**: at the top of `/etc/caddy/Caddyfile` add the block below, with all of Cloudflare's addresses, then `sudo systemctl reload caddy`. In `/etc/materialize/env` write `MATERIALIZE_TRUST_PROXY=2`, then `sudo systemctl restart materialize`.
+
+  ```caddy
+  {
+    servers {
+      trusted_proxies static 173.245.48.0/20 103.21.244.0/22 …
+    }
+  }
+  ```
+
+- **Nginx**: `trustProxy: true`, and instead of `$remote_addr` use the `real_ip` module with Cloudflare's addresses and the `CF-Connecting-IP` header.
+
+Without Cloudflare's addresses in Caddy, `2` alone isn't enough: Caddy replaces what Cloudflare says about the visitor with Cloudflare's own address.
 
 ## 4. Server firewall
 
@@ -126,7 +152,7 @@ Every day the server saves to the `backups` folder, next to the database (for ex
 
 These copies live on the same server: if the server breaks, they're lost with it. The recommended solution is the **off-server copy**, in Settings → Backups: every night the backups go, encrypted, to S3-compatible storage or a WebDAV folder. How to turn it on and how to restore backups is explained in the [guide](guide/12-updates-and-backups.md#off-server-copy).
 
-There's also **Download everything**: a single `.tar.gz` archive with the database, all the original images and the fonts. It's built while you download it, so it takes no space on the server even with many GB. Keep a copy somewhere else, for example on your computer or in a cloud.
+There's also **Download everything**: a single `.tar.gz` archive with the database, all the original images and the fonts. Like the single backups, it asks for your password: inside are the visitors' messages, the accounts and the keys of the connected services. It's built while you download it, so it takes no space on the server even with many GB. Keep a copy somewhere else, for example on your computer or in a cloud.
 
 Alternatively, an automatic copy from another computer:
 
@@ -151,28 +177,34 @@ With a hosted database (Turso, libSQL), the provider makes the database backups:
 
 ## 7. Updates
 
-- **Update Materialize:** security fixes arrive with new versions.
-- **Check the dependencies:** `npm run audit` looks for known vulnerabilities. In the Materialize repository, GitHub does it every week too (`.github/workflows/check.yml`), and Dependabot proposes the updates.
-- **Update Node.js:** use a version that's still supported (Materialize needs Node 24 or later).
+- **Update Materialize:** security fixes arrive with new versions. An update from the panel also brings Astro, Vite and the other packages it stands on up to date.
+- **Check the dependencies:** `npm audit`, in the site's folder, looks for known vulnerabilities. In the Materialize repository, GitHub does it every week too (`.github/workflows/check.yml`), and Dependabot proposes the updates.
+- **Update Node.js and Caddy:** Materialize needs Node 24 or later, in a version that's still supported. On a VPS set up with the script they update by themselves, together with the system's security fixes; if yours was set up before version 0.11, run the installation command again once. With Docker, every now and then run `docker compose pull && docker compose up -d`: the image is rebuilt every week.
+
+Found a vulnerability in Materialize? [SECURITY.md](../SECURITY.md) explains how to report it privately.
 
 ## What Materialize already does
 
-| Protection                                                                                         | Where                         |
-| -------------------------------------------------------------------------------------------------- | ----------------------------- |
-| Passwords hashed with scrypt                                                                       | always                        |
-| A pause after 5 mistakes per email and 20 per address, doubling up to an hour                      | always, saved in the database |
-| Two-step verification (authenticator app) and backup codes                                         | Your profile → Security       |
-| Passkeys (Face ID, Touch ID, Windows Hello, security keys), bound to the site's address            | Your profile → Security       |
-| Sessions that expire after 14 days of inactivity, a list of devices                                | Your profile → Security       |
-| Email notices: failed attempts, address changes, verification turned off                           | with email set up             |
-| Browser rules (CSP) on the panel: no foreign scripts, data sent only to its own server             | always                        |
-| CSRF protection, `HttpOnly` and `SameSite` session cookies                                         | always                        |
-| Custom code only from administrators, in an isolated preview                                       | always                        |
-| Analytics and marketing scripts held until the visitor consents                                    | Settings → Tracking           |
-| Images reloaded and converted again; internal addresses blocked when importing an image from a URL | always                        |
-| Saved pages cleaned before becoming HTML: no scripts from tags, CSS, components or SVG             | always                        |
-| Form webhooks only to public addresses (`MATERIALIZE_PRIVATE_WEBHOOKS=1` for a local service)      | always                        |
-| Visitor comments: spam checks without CAPTCHA, approval before they show, no IP saved              | Settings → Comments           |
-| Size limits on requests, and on form messages per address                                          | always                        |
-| Activity log, kept for a year                                                                      | Settings → Activity log       |
-| Daily database backups                                                                             | Settings → Backups            |
+| Protection                                                                                                                                             | Where                         |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------- |
+| Passwords hashed with scrypt                                                                                                                           | always                        |
+| A pause after 5 mistakes on one email from the same address, 20 from one address on any email, 50 on one email from anywhere; it doubles up to an hour | always, saved in the database |
+| Your password again to download backups, turn on two-step verification, add or remove a passkey                                                        | always                        |
+| A new password ends the other sessions and revokes tokens and links already sent                                                                       | always                        |
+| Two-step verification (authenticator app) and backup codes                                                                                             | Your profile → Security       |
+| Passkeys (Face ID, Touch ID, Windows Hello, security keys), bound to the site's address                                                                | Your profile → Security       |
+| Sessions that expire after 14 days of inactivity, a list of devices                                                                                    | Your profile → Security       |
+| Email notices: failed attempts, address changes, verification turned off                                                                               | with email set up             |
+| Browser rules (CSP) on the panel: no foreign scripts, data sent only to its own server                                                                 | always                        |
+| CSRF protection, `HttpOnly` and `SameSite` session cookies                                                                                             | always                        |
+| Custom code only from administrators, by hand: not with a token, nor by the AI                                                                         | always                        |
+| Analytics and marketing scripts held until the visitor consents                                                                                        | Settings → Tracking           |
+| Images reloaded and converted again; internal addresses blocked when importing an image from a URL                                                     | always                        |
+| Saved pages cleaned before becoming HTML: no scripts from tags, CSS, components or SVG                                                                 | always                        |
+| Form webhooks only to public addresses (`MATERIALIZE_PRIVATE_WEBHOOKS=1` for a local service)                                                          | always                        |
+| Visitor comments: spam checks without CAPTCHA, approval before they show, no IP saved                                                                  | Settings → Comments           |
+| Size limits on requests, and on form messages per address                                                                                              | always                        |
+| Database, backups and attachments readable only by the user who runs the server                                                                        | always                        |
+| Off-server copies encrypted, each tied to its own name: one swapped for another is refused                                                             | Settings → Backups            |
+| Activity log, kept for a year                                                                                                                          | Settings → Activity log       |
+| Daily database backups                                                                                                                                 | Settings → Backups            |

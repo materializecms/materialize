@@ -1,12 +1,14 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { randomBytes } from 'node:crypto'
+import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { defineCollection, defineConfig, f } from '@materializecms/core'
 import { type Database, openDatabase } from '@materializecms/db'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { saveStream, tarGz } from '../src/archive.ts'
+import { inspectTarGz, saveStream, tarGz } from '../src/archive.ts'
 import { createApp, VERSION } from '../src/index.ts'
 import { applyArchive, type Restorer } from '../src/restore.ts'
+import { t } from '../src/t.ts'
 
 const PASSWORD = 'una-password-lunga'
 let dir: string
@@ -106,7 +108,8 @@ describe('restoring an archive from the panel', () => {
   it('takes an archive made by «Scarica tutto», checks it and restarts with it', async () => {
     await setUp()
     // A real archive of this very site, as «Scarica tutto» downloads it.
-    const archive = await admin('GET', '/api/backups/archive')
+    const { ticket } = (await admin('POST', '/api/backups/ticket', { json: { password: PASSWORD } })).body
+    const archive = await admin('GET', `/api/backups/archive?ticket=${ticket}`)
     expect(archive.status).toBe(200)
     const done = await admin('POST', '/api/backups/restore', { body: archive.bytes })
     expect(done.status).toBe(200)
@@ -207,6 +210,81 @@ describe('putting an archive in place', () => {
     await rm(other, { recursive: true, force: true })
   })
 })
+
+describe('a restore that does not succeed', () => {
+  it('leaves the site as it was, with what the database had not written down yet', async () => {
+    await setUp()
+    // The server stopped at once: its last changes are still in the write-ahead file.
+    const site = join(dir, 'fermato')
+    await mkdir(site)
+    for (const end of ['', '-wal']) await copyFile(join(dir, `content.db${end}`), join(site, `content.db${end}`))
+    expect((await stat(join(site, 'content.db-wal'))).size).toBeGreaterThan(0)
+
+    const people = async () => {
+      const db = await openDatabase({ url: `file:${join(site, 'content.db')}` })
+      const { rows } = await db.client.execute('SELECT email FROM users')
+      db.close()
+      return rows.map((r) => r.email)
+    }
+    const broken: Record<string, Buffer | string> = {
+      rovinato: Buffer.concat([Buffer.from('SQLite format 3\0'), Buffer.alloc(8000, 7)]),
+      'di un altro programma': await foreignDatabase(),
+    }
+    for (const [name, db] of Object.entries(broken)) {
+      const file = join(dir, `${name}.tar.gz`)
+      await writeFile(file, await archiveOf({ 'materialize.json': manifest(), 'content.db': db }))
+      const run = applyArchive({
+        file,
+        database: { url: `file:${join(site, 'content.db')}` },
+        mediaDir: join(site, 'media'),
+      })
+      await expect(run, name).rejects.toThrow(t('Il database da ripristinare è rovinato, o non è di Materialize.'))
+      expect(await people(), name).toEqual(['elena@example.com'])
+    }
+    // A disk that fills up halfway: the archive ends before its end.
+    const cut = await archiveOf({ 'content.db': randomBytes(200_000) })
+    await writeFile(join(dir, 'tagliato.tar.gz'), cut.subarray(0, 100_000))
+    await expect(
+      applyArchive({
+        file: join(dir, 'tagliato.tar.gz'),
+        database: { url: `file:${join(site, 'content.db')}` },
+        mediaDir: join(site, 'media'),
+      }),
+    ).rejects.toThrow()
+    expect(await people()).toEqual(['elena@example.com'])
+    expect((await readdir(site)).filter((n) => /nuovo|restoring/.test(n))).toEqual([])
+  })
+})
+
+describe('archives made to do harm', () => {
+  it('counts empty files too, however many they are', async () => {
+    const empty = await writeAndPath(dir, 'vuoto', '')
+    const file = join(dir, 'tanti.tar.gz')
+    await saveStream(tarGz(Array.from({ length: 2000 }, (_, i) => ({ name: `media/${i}`, path: empty }))), file)
+    expect((await inspectTarGz(file)).entries).toHaveLength(2000)
+    await expect(inspectTarGz(file, {}, 500_000)).rejects.toThrow('too large')
+  })
+
+  it('a file that cannot be read ends the archive with an error, not the server', async () => {
+    const path = await writeAndPath(dir, 'chiuso', 'x'.repeat(1000))
+    await chmod(path, 0o000)
+    // Root reads everything: nothing to see there.
+    if (process.getuid?.() === 0) return
+    await expect(saveStream(tarGz([{ name: 'media/a', path }]), join(dir, 'a.tar.gz'))).rejects.toThrow()
+    await expect(inspectTarGz(join(dir, 'non-esiste.tar.gz'))).rejects.toThrow()
+  })
+})
+
+/** A real SQLite database, made by something else. */
+async function foreignDatabase(): Promise<Buffer> {
+  const path = join(dir, 'altro.db')
+  const db = await openDatabase({ url: `file:${path}` })
+  await db.client.execute('CREATE TABLE cose (a)')
+  await db.client.execute('DROP TABLE _materialize_schema')
+  await db.client.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+  db.close()
+  return readFile(path)
+}
 
 async function writeAndPath(folder: string, name: string, data: string) {
   const path = join(folder, name)

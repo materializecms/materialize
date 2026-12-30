@@ -3,6 +3,7 @@ import { type Database, openDatabase } from '@materializecms/db'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createApp } from '../src/index.ts'
 import { codeAt, stepAt, verifyCode } from '../src/totp.ts'
+import { networkOf } from '../src/visitor.ts'
 
 const config = defineConfig({
   site: { name: 'Studio Rossi' },
@@ -55,8 +56,8 @@ const login = (who: ReturnType<typeof client>, password = PASSWORD, email = 'ele
   who('POST', '/api/auth/login', { email, password })
 
 /** Turns two-step verification on for whoever `who` is; returns the secret and recovery codes. */
-async function enable(who: ReturnType<typeof client>) {
-  const { body } = await who('POST', '/api/auth/2fa/setup')
+async function enable(who: ReturnType<typeof client>, password = PASSWORD) {
+  const { body } = await who('POST', '/api/auth/2fa/setup', { password })
   const done = await who('POST', '/api/auth/2fa/enable', { code: codeAt(body.secret, stepAt()) })
   return { secret: body.secret as string, codes: done.body.recoveryCodes as string[] }
 }
@@ -68,8 +69,8 @@ describe('sign-in limits', () => {
     const locked = await login(someone)
     expect(locked.status).toBe(429)
     expect(locked.body.error.message).toMatch(/riprova tra/)
-    // From another address too: the account is paused, not the attacker.
-    expect((await login(client('10.0.0.3'))).status).toBe(429)
+    // Whoever guesses waits, not the owner: from another address the right password still works.
+    expect((await login(client('10.0.0.3'))).status).toBe(200)
 
     const ghost = client('10.0.0.4')
     for (let i = 0; i < 5; i++) await login(ghost, 'x', 'nessuno@example.com')
@@ -82,6 +83,53 @@ describe('sign-in limits', () => {
     expect((await login(attacker)).status).toBe(429)
     // Elena, from her own address, is not affected.
     expect((await login(client('10.0.0.10'))).status).toBe(200)
+  })
+
+  it('count passwords sent all at once', async () => {
+    const answers = await Promise.all(
+      Array.from({ length: 30 }, () => login(client('10.0.0.20'), 'sbagliata').then((r) => r.status)),
+    )
+    expect(answers.filter((s) => s === 401)).toHaveLength(5)
+    expect(answers.filter((s) => s === 429)).toHaveLength(25)
+  })
+
+  it('pause an account tried from many addresses, though much later', async () => {
+    let tried = 0
+    for (let net = 0; net < 12; net++)
+      for (let i = 0; i < 5; i++) if ((await login(client(`10.1.${net}.1`), 'sbagliata')).status === 401) tried++
+    expect(tried).toBe(50)
+    expect((await login(client('10.0.0.21'))).status).toBe(429)
+  })
+
+  it('see a whole IPv6 network as one address', async () => {
+    const from = (i: number) => client(`2001:db8:1:2::${i.toString(16)}`)
+    for (let i = 1; i <= 5; i++) expect((await login(from(i), 'sbagliata')).status).toBe(401)
+    expect((await login(from(99), 'sbagliata')).status).toBe(429)
+    expect((await login(client('2001:db8:1:3::1'))).status).toBe(200)
+    expect(networkOf('[2001:DB8:1:2::9]:443')).toBe('2001:db8:1:2::/64')
+    expect(networkOf('::ffff:10.0.0.1')).toBe('10.0.0.1')
+    expect(networkOf('10.0.0.1:5000')).toBe('10.0.0.1')
+    expect(networkOf('::1')).toBe('0:0:0:0::/64')
+  })
+
+  it('good sign-ins do not use up the attempts of an office', async () => {
+    for (let i = 0; i < 25; i++) expect((await login(client('10.0.0.22'))).status).toBe(200)
+  })
+
+  it('hold for the password asked again inside the panel', async () => {
+    const change = (current: string) => admin('POST', '/api/auth/password', { current, next: 'nuova-password-1' })
+    for (let i = 0; i < 5; i++) expect((await change('sbagliata')).status).toBe(422)
+    expect((await change(PASSWORD)).status).toBe(429)
+  })
+
+  it('do not fill the disk: long emails are refused, and pauses are noted once', async () => {
+    const attacker = client('10.0.0.23')
+    expect((await login(attacker, 'x', `${'a'.repeat(5000)}@example.com`)).status).toBe(422)
+    for (let i = 0; i < 40; i++) await login(attacker, 'x', `utente${i}@example.com`)
+    const { body } = await admin('GET', '/api/activity?group=access')
+    const actions = body.items.map((i: { action: string }) => i.action)
+    expect(actions.filter((a: string) => a === 'login.failed')).toHaveLength(20)
+    expect(actions.filter((a: string) => a === 'login.blocked')).toHaveLength(1)
   })
 
   it('forget the failures of an email after a good sign-in', async () => {
@@ -128,6 +176,25 @@ describe('two-step verification', () => {
     )
   })
 
+  it('accepts a code once, and few guesses, even all at once', async () => {
+    const { secret, codes } = await enable(admin)
+    const ticketFor = async (ip: string) => (await login(client(ip))).body.ticket as string
+    const verify = (ip: string, ticket: string, code: string) =>
+      client(ip)('POST', '/api/auth/login/verify', { ticket, code }).then((r) => r.status)
+
+    const recovery = codes[0] as string
+    const tickets = [await ticketFor('10.0.4.1'), await ticketFor('10.0.4.2')]
+    const twice = await Promise.all(tickets.map((ticket, i) => verify(`10.0.4.${i + 1}`, ticket, recovery)))
+    expect(twice.sort()).toEqual([200, 401])
+
+    const ticket = await ticketFor('10.0.4.3')
+    const right = codeAt(secret, stepAt() + 1)
+    const wrong = right === '000000' ? '000001' : '000000'
+    const guesses = await Promise.all(Array.from({ length: 20 }, () => verify('10.0.4.3', ticket, wrong)))
+    expect(guesses.filter((s) => s === 401).length).toBeLessThanOrEqual(5)
+    expect(guesses.filter((s) => s === 429).length).toBeGreaterThanOrEqual(15)
+  })
+
   it('can be required for everyone, and reset by an administrator', async () => {
     // An administrator turns it on for themselves first.
     expect((await admin('PUT', '/api/security', { requireTwoFactor: true })).status).toBe(409)
@@ -142,13 +209,18 @@ describe('two-step verification', () => {
     })
     expect((await marco('GET', '/api/auth/me')).body.needsTwoFactor).toBe(true)
     expect((await marco('GET', '/api/schema')).body.error.code).toBe('two_factor_required')
-    await enable(marco)
+    await enable(marco, 'password-di-marco')
     expect((await marco('GET', '/api/schema')).status).toBe(200)
     // Nor can it be turned off while required.
     expect((await marco('POST', '/api/auth/2fa/disable', { password: 'password-di-marco' })).status).toBe(409)
 
     const reset = await admin('DELETE', `/api/users/${joined.body.user.id}/two-factor`)
     expect(reset.body.user.twoFactor).toBe(false)
+  })
+
+  it('needs the password to be turned on', async () => {
+    expect((await admin('POST', '/api/auth/2fa/setup', { password: 'sbagliata' })).status).toBe(422)
+    expect((await admin('POST', '/api/auth/2fa/setup', { password: PASSWORD })).status).toBe(200)
   })
 
   it('is not skipped by a password reset link', async () => {
@@ -265,7 +337,17 @@ describe('backups', () => {
         'SQLite format 3',
       )
 
-      expect((await me('GET', '/api/backups/..%2Fcontent.db')).status).toBe(404)
+      // A copy holds everyone's data: a session left open is not enough to take it away.
+      const name = items[0]?.name as string
+      expect((await me('GET', `/api/backups/${name}`)).status).toBe(403)
+      expect((await me('POST', '/api/backups/ticket', { password: 'sbagliata' })).status).toBe(422)
+      const ticket = async () => (await me('POST', '/api/backups/ticket', { password: PASSWORD })).body.ticket as string
+      const once = await ticket()
+      const download = async () =>
+        (await app.request(`/api/backups/${name}?ticket=${once}`, { headers: { cookie: cookieOf(me) } })).status
+      expect(await download()).toBe(200)
+      expect(await download()).toBe(403)
+      expect((await me('GET', `/api/backups/..%2Fcontent.db?ticket=${await ticket()}`)).status).toBe(404)
       expect((await me('DELETE', `/api/backups/${items[1]?.name}`)).status).toBe(200)
       const log = (await me('GET', '/api/activity?group=settings')).body.items.map((e: { action: string }) => e.action)
       expect(log).toContain('backup.created')
@@ -312,7 +394,8 @@ describe('media backups and the whole archive', () => {
       expect(JSON.parse(await readFile(join(dir, 'backups', 'media', '.removed.json'), 'utf8'))).toHaveProperty('b.jpg')
 
       // The whole archive, downloaded and read back: database, originals, no resized copies.
-      const res = await app.request('/api/backups/archive', {
+      const { ticket } = (await me('POST', '/api/backups/ticket', { password: PASSWORD })).body
+      const res = await app.request(`/api/backups/archive?ticket=${ticket}`, {
         headers: { origin: 'http://localhost', cookie: cookieOf(me) },
       })
       expect(res.status).toBe(200)

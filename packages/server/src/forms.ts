@@ -1,6 +1,6 @@
 import { createHash, createHmac } from 'node:crypto'
 import { mkdir, rm, writeFile } from 'node:fs/promises'
-import { extname, join } from 'node:path'
+import { extname, join, resolve, sep } from 'node:path'
 import { FILE_TYPES, FORM_FILE_MAX, type FormDefinition } from '@materializecms/core/page'
 import type { SubmissionFile } from '@materializecms/db'
 import { RemoteError, remoteFetch } from './remote.ts'
@@ -130,9 +130,10 @@ export const fingerprintOf = (form: string, data: Record<string, string>) =>
     )
     .digest('hex')
 
-/** A file name safe on any disk, keeping its extension. */
+/** A file name safe on any disk, keeping its extension. Only its end is read: visitors write it. */
 const safeName = (name: string) =>
   name
+    .slice(-160)
     .normalize('NFKD')
     .replace(/[^\w.-]+/g, '-')
     .replace(/^-+|-+$/g, '')
@@ -147,13 +148,26 @@ export async function saveFiles(dir: string, id: string, files: IncomingFile[]):
   for (const [i, f] of files.entries()) {
     const path = `${id}/${i + 1}-${safeName(f.name)}`
     await writeFile(join(dir, path), f.bytes)
-    saved.push({ field: f.field, name: f.name, size: f.bytes.length, type: f.type, path })
+    saved.push({ field: f.field, name: f.name.slice(-200), size: f.bytes.length, type: f.type, path })
   }
   return saved
 }
 
-export const removeFiles = (dir: string, id: string) =>
-  rm(join(dir, id), { recursive: true, force: true }).catch(() => {})
+/**
+ * Where a path saved in the database points inside the uploads folder, or null when it leads
+ * elsewhere (the folder itself included): a database restored from an archive is someone's data too.
+ */
+export function uploadPath(dir: string, path: string): string | null {
+  const root = resolve(dir)
+  const full = resolve(root, path)
+  return full.startsWith(root + sep) ? full : null
+}
+
+/** Deletes a message's own folder: its name is the message's id, one level, never a path. */
+export async function removeFiles(dir: string, id: string) {
+  const folder = /^[\w-]+$/.test(id) ? uploadPath(dir, id) : null
+  if (folder) await rm(folder, { recursive: true, force: true }).catch(() => {})
+}
 
 /** The signature of a webhook body: `sha256=` and the HMAC of the body with the site's secret. */
 export const webhookSignature = (secret: string, body: string) =>

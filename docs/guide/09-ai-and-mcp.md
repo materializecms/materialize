@@ -82,4 +82,6 @@ MCP is a standard way for an AI application (Claude Desktop, Claude Code, other 
    - **Claude Code**: a command to copy;
    - **Claude Desktop and local clients**: the lines to put in the client's configuration file.
 
-You can **revoke** a token at any time from the same page. **Settings → Protection → Security** lists tokens that haven't been used in a while.
+A few things are done only by hand in the panel, never with a token nor by the AI, not even an administrator's: custom code, who receives the forms' messages, and sending a newsletter. A page the AI reads could contain hidden instructions, and this way they can't get that far.
+
+You can **revoke** a token at any time from the same page; changing your password revokes them all. **Settings → Protection → Security** lists tokens that haven't been used in a while.

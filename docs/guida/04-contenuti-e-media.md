@@ -4,7 +4,7 @@
 
 Le voci del menu **Contenuti** sono le **raccolte** del sito. Ogni sito nuovo ne ha due: **Pagine** e **Articoli**, il blog. A seconda del sito ce ne possono essere altre, come Progetti o Team. Ogni voce di una raccolta ha i suoi campi: titolo, testi, immagini, date, collegamenti ad altre voci.
 
-Raccolte e campi oltre a Pagine e Articoli li aggiunge chi sviluppa il sito, in `materialize.config.ts` (vedi il [README](../../README.md#lo-schema-è-codice)). Chi scrive i contenuti li trova già pronti nel pannello.
+Raccolte e campi oltre a Pagine e Articoli li aggiunge chi sviluppa il sito, in `materialize.config.ts` (vedi il [README](../../README.it.md#lo-schema-è-codice)). Chi scrive i contenuti li trova già pronti nel pannello.
 
 ## Articoli
 

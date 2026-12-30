@@ -81,19 +81,25 @@ export function RecoveryCodes({ codes, onDone }: { codes: string[]; onDone: () =
 }
 
 /**
- * Turning two-step verification on: scan the code (or type the key), confirm with the first
- * code, save the recovery codes.
+ * Turning two-step verification on: the password again, scan the code (or type the key), confirm
+ * with the first code, save the recovery codes.
  */
 export function TwoFactorSetup({ onDone, onCancel }: { onDone: () => void; onCancel?: () => void }) {
-  const setup = useQuery({ queryKey: ['2fa-setup'], queryFn: api.setupTwoFactor, staleTime: Infinity, gcTime: 0 })
+  const [setup, setSetup] = useState<{ secret: string; uri: string } | null>(null)
   const [code, setCode] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [codes, setCodes] = useState<string[] | null>(null)
 
   if (codes) return <RecoveryCodes codes={codes} onDone={onDone} />
-  if (setup.isPending) return <Spinner />
-  if (setup.error || !setup.data) return <p className="text-[14px] text-danger">{setup.error?.message}</p>
+  if (!setup)
+    return (
+      <PasswordStep
+        label={t('Continua')}
+        onCancel={onCancel}
+        onConfirm={async (password) => setSetup(await api.setupTwoFactor(password))}
+      />
+    )
 
   const confirm = async (e: FormEvent) => {
     e.preventDefault()
@@ -118,16 +124,16 @@ export function TwoFactorSetup({ onDone, onCancel }: { onDone: () => void; onCan
         <li>{t('Inserisci il codice di 6 cifre che l’app mostra.')}</li>
       </ol>
       <div className="flex items-center gap-4">
-        <QrCode value={setup.data.uri} />
+        <QrCode value={setup.uri} />
         <div className="min-w-0 space-y-1.5">
           <span className="block text-[12px] font-medium text-fg3">{t('Chiave')}</span>
           <code className="block font-mono text-[13px] leading-relaxed break-all text-fg2">
-            {setup.data.secret.replace(/(.{4})/g, '$1 ').trim()}
+            {setup.secret.replace(/(.{4})/g, '$1 ').trim()}
           </code>
           <button
             type="button"
             className="text-[13px] font-medium text-accent hover:underline"
-            onClick={() => navigator.clipboard?.writeText(setup.data.secret).then(() => toast(t('Chiave copiata')))}
+            onClick={() => navigator.clipboard?.writeText(setup.secret).then(() => toast(t('Chiave copiata')))}
           >
             {t('Copia la chiave')}
           </button>
@@ -184,7 +190,7 @@ export function deviceName(userAgent: string | null): { label: string; mobile: b
   return { label: os ? t('{browser} su {os}', { browser, os }) : browser, mobile: /iPhone|Android|Mobile/.test(ua) }
 }
 
-/** Asks for the password before something sensitive (turning off, new recovery codes). */
+/** Asks for the password before something sensitive: whatever changes how this person signs in. */
 function PasswordStep({
   label,
   danger,
@@ -194,7 +200,7 @@ function PasswordStep({
   label: string
   danger?: boolean
   onConfirm: (password: string) => Promise<void>
-  onCancel: () => void
+  onCancel?: () => void
 }) {
   const [password, setPassword] = useState('')
   const [error, setError] = useState<string | null>(null)
@@ -230,7 +236,7 @@ function PasswordStep({
         />
         {error && <p className="mt-1 text-[13px] text-danger">{error}</p>}
       </div>
-      <Button onClick={onCancel}>{t('Annulla')}</Button>
+      {onCancel && <Button onClick={onCancel}>{t('Annulla')}</Button>}
       <Button type="submit" variant={danger ? 'danger' : 'primary'} loading={busy}>
         {label}
       </Button>
@@ -267,6 +273,7 @@ export function AddPasskeyStep({ onCancel, onDone }: { onCancel: () => void; onD
  */
 function Passkeys({ data, onChange }: { data: AccountSecurity; onChange: () => Promise<void> }) {
   const [adding, setAdding] = useState(false)
+  const [removing, setRemoving] = useState<string | null>(null)
   const supported = passkeysSupported()
   const count = data.passkeys.length
   return (
@@ -310,38 +317,42 @@ function Passkeys({ data, onChange }: { data: AccountSecurity; onChange: () => P
       {count > 0 && (
         <ul className="mt-3 divide-y divide-line overflow-hidden rounded-xl border border-line">
           {data.passkeys.map((p) => (
-            <li key={p.id} className="flex items-center gap-3 px-3 py-2">
-              <div className="min-w-0 flex-1">
-                <div className="truncate text-[13px] font-medium">{p.name}</div>
-                <div className="text-[12px] text-fg3">
-                  {p.lastUsedAt
-                    ? t('Usata {when}', { when: relativeTime(p.lastUsedAt) })
-                    : t('Aggiunta {when}, non ancora usata', { when: relativeTime(p.createdAt) })}
+            <li key={p.id} className="px-3 py-2">
+              <div className="flex items-center gap-3">
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-[13px] font-medium">{p.name}</div>
+                  <div className="text-[12px] text-fg3">
+                    {p.lastUsedAt
+                      ? t('Usata {when}', { when: relativeTime(p.lastUsedAt) })
+                      : t('Aggiunta {when}, non ancora usata', { when: relativeTime(p.createdAt) })}
+                  </div>
                 </div>
+                {removing !== p.id && (
+                  <Button size="sm" className="hover:text-danger" onClick={() => setRemoving(p.id)}>
+                    {t('Togli')}
+                  </Button>
+                )}
               </div>
-              <Button
-                size="sm"
-                className="hover:text-danger"
-                onClick={async () => {
-                  if (
-                    !confirm(
-                      t('Togliere la passkey «{name}»? Su quel dispositivo non servirà più per entrare.', {
-                        name: p.name,
-                      }),
-                    )
-                  )
-                    return
-                  try {
-                    await api.removePasskey(p.id)
-                    toast(t('Passkey tolta'))
-                    await onChange()
-                  } catch (err) {
-                    toast((err as Error).message, 'error')
-                  }
-                }}
-              >
-                {t('Togli')}
-              </Button>
+              {removing === p.id && (
+                <>
+                  <p className="mt-2 text-[13px] text-fg2">
+                    {t('Togliere la passkey «{name}»? Su quel dispositivo non servirà più per entrare.', {
+                      name: p.name,
+                    })}
+                  </p>
+                  <PasswordStep
+                    label={t('Togli')}
+                    danger
+                    onCancel={() => setRemoving(null)}
+                    onConfirm={async (password) => {
+                      await api.removePasskey(p.id, password)
+                      setRemoving(null)
+                      toast(t('Passkey tolta'))
+                      await onChange()
+                    }}
+                  />
+                </>
+              )}
             </li>
           ))}
         </ul>

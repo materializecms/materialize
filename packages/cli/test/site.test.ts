@@ -27,6 +27,16 @@ describe('dev site', () => {
       '/.git/config',
       '/package.json?import',
       '/@fs/Users/elena/sito/materialize.config.ts',
+      '/materialize.config.ts%3Fimport',
+      '/materialize.config.ts%253Fimport',
+      '/materialize.config?import',
+      '/@fs/Users/elena/sito/materialize.config?import&t=1',
+      '/package?raw',
+      '/package%3Fimport',
+      '/materialize.config.ts/',
+      '/%5Cmaterialize.config.ts',
+      '/materialize.config.ts%00',
+      '/%252Eenv',
     ])
       expect(devGuard(url), url).toBe(404)
     for (const url of [
@@ -35,6 +45,9 @@ describe('dev site', () => {
       '/node_modules/.vite/deps/astro.js',
       '/@vite/client',
       '/blog/package.json-tips',
+      '/package',
+      '/package?utm_source=a',
+      '/blog/100%25-lino',
       '/blog/.envelope',
     ])
       expect(devGuard(url), url).toBeNull()

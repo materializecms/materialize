@@ -80,6 +80,26 @@ async function reach(url: string, init: RequestInit & { duplex?: 'half' }): Prom
   }
 }
 
+/** The most a service can answer with a list or a message, and the most files a list can hold. */
+const TEXT_MAX = 32 * 1024 * 1024
+const ITEMS_MAX = 1_000_000
+
+/** The text of an answer, up to `TEXT_MAX`: a service that never stops sending is not followed. */
+async function textOf(res: Response): Promise<string> {
+  if (!res.body) return ''
+  const chunks: Uint8Array[] = []
+  let size = 0
+  for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+    size += chunk.length
+    if (size > TEXT_MAX) throw new RemoteError(t('Il servizio manda una risposta troppo lunga'))
+    chunks.push(chunk)
+  }
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+/** An error for a list with no end: the same page again, folders inside themselves, too many files. */
+const endless = () => new RemoteError(t('L’elenco dei file del servizio non finisce: controlla la cartella dei backup'))
+
 const fileBody = (file: string) => Readable.toWeb(createReadStream(file)) as ReadableStream
 
 async function saveBody(res: Response, file: string) {
@@ -179,7 +199,7 @@ export function createS3Storage(target: S3Target, prefix = ''): RemoteStorage {
       body: opts.body,
       ...(opts.body instanceof ReadableStream ? { duplex: 'half' as const } : {}),
     })
-    if (!res.ok && !(method === 'DELETE' && res.status === 404)) throw failure(what, res.status, await res.text())
+    if (!res.ok && !(method === 'DELETE' && res.status === 404)) throw failure(what, res.status, await textOf(res))
     return res
   }
   return {
@@ -202,16 +222,17 @@ export function createS3Storage(target: S3Target, prefix = ''): RemoteStorage {
       await saveBody(await call(t('Download di {key}', { key }), 'GET', full(key), { payload: EMPTY_HASH }), file)
     },
     async getText(key) {
-      return (await call(t('Download di {key}', { key }), 'GET', full(key), { payload: EMPTY_HASH })).text()
+      return textOf(await call(t('Download di {key}', { key }), 'GET', full(key), { payload: EMPTY_HASH }))
     },
     async list(folder) {
       const items: RemoteItem[] = []
       const strip = full('').length
       let token = ''
+      const pages = new Set<string>()
       do {
         const query: Record<string, string> = { 'list-type': '2', prefix: full(folder) }
         if (token) query['continuation-token'] = token
-        const xml = await (await call(t('Elenco dei file'), 'GET', '', { query, payload: EMPTY_HASH })).text()
+        const xml = await textOf(await call(t('Elenco dei file'), 'GET', '', { query, payload: EMPTY_HASH }))
         for (const block of xml.match(/<Contents>[\s\S]*?<\/Contents>/g) ?? [])
           items.push({
             key: unescapeXml(xmlValue(block, 'Key')).slice(strip),
@@ -219,6 +240,8 @@ export function createS3Storage(target: S3Target, prefix = ''): RemoteStorage {
             modified: new Date(xmlValue(block, 'LastModified')),
           })
         token = xmlValue(xml, 'IsTruncated') === 'true' ? unescapeXml(xmlValue(xml, 'NextContinuationToken')) : ''
+        if ((token && pages.has(token)) || pages.size > 10_000 || items.length > ITEMS_MAX) throw endless()
+        pages.add(token)
       } while (token)
       return items
     },
@@ -237,7 +260,7 @@ export function createWebDavStorage(target: WebDavTarget): RemoteStorage {
   const made = new Set<string>()
   const call = async (what: string, method: string, key: string, init: RequestInit & { duplex?: 'half' } = {}) => {
     const res = await reach(url(key), { ...init, method, headers: { authorization: auth, ...init.headers } })
-    if (!res.ok && !(method === 'DELETE' && res.status === 404)) throw failure(what, res.status, await res.text())
+    if (!res.ok && !(method === 'DELETE' && res.status === 404)) throw failure(what, res.status, await textOf(res))
     return res
   }
   /** The folders of a path, one by one, the backup folder itself first: WebDAV does not make them. */
@@ -245,7 +268,7 @@ export function createWebDavStorage(target: WebDavTarget): RemoteStorage {
     if (!made.has('')) {
       const res = await reach(root, { method: 'MKCOL', headers: { authorization: auth } })
       if (!res.ok && res.status !== 405)
-        throw failure(t('Creazione della cartella dei backup'), res.status, await res.text())
+        throw failure(t('Creazione della cartella dei backup'), res.status, await textOf(res))
       made.add('')
     }
     const parts = key.split('/').slice(0, -1)
@@ -255,7 +278,7 @@ export function createWebDavStorage(target: WebDavTarget): RemoteStorage {
       const res = await reach(url(dir), { method: 'MKCOL', headers: { authorization: auth } })
       // 405: it exists already.
       if (!res.ok && res.status !== 405)
-        throw failure(t('Creazione della cartella {dir}', { dir }), res.status, await res.text())
+        throw failure(t('Creazione della cartella {dir}', { dir }), res.status, await textOf(res))
       made.add(dir)
     }
   }
@@ -280,20 +303,25 @@ export function createWebDavStorage(target: WebDavTarget): RemoteStorage {
       await saveBody(await call(t('Download di {key}', { key }), 'GET', key), file)
     },
     async getText(key) {
-      return (await call(t('Download di {key}', { key }), 'GET', key)).text()
+      return textOf(await call(t('Download di {key}', { key }), 'GET', key))
     },
     async list(folder) {
       const items: RemoteItem[] = []
       const rootPath = decodeURIComponent(new URL(root).pathname)
+      const walked = new Set<string>()
       const walk = async (dir: string) => {
+        // The backups are never this deep: a folder that holds itself would go on forever.
+        if (dir.split('/').length > 12 || walked.size > 10_000 || items.length > ITEMS_MAX) throw endless()
+        if (walked.has(dir)) return
+        walked.add(dir)
         const res = await reach(url(dir), {
           method: 'PROPFIND',
           headers: { authorization: auth, depth: '1', 'content-type': 'application/xml' },
           body: '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getcontentlength/><d:getlastmodified/><d:resourcetype/></d:prop></d:propfind>',
         })
         if (res.status === 404) return
-        if (!res.ok) throw failure(t('Elenco dei file'), res.status, await res.text())
-        const xml = await res.text()
+        if (!res.ok) throw failure(t('Elenco dei file'), res.status, await textOf(res))
+        const xml = await textOf(res)
         // Namespaces differ between servers (d:, D:, none): matched by local name.
         for (const block of xml.match(/<(?:\w+:)?response[\s>][\s\S]*?<\/(?:\w+:)?response>/g) ?? []) {
           const href = /<(?:\w+:)?href>([^<]+)</.exec(block)?.[1] ?? ''

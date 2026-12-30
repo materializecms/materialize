@@ -1,0 +1,96 @@
+# The Docker image, on GitHub's registry (ghcr.io). Built at every release and again every week from
+# the same version, so that `docker compose pull` brings the security fixes of Node.js and Debian too:
+# between one release and the next they would stay out.
+name: Docker image
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+  workflow_dispatch:
+  schedule:
+    - cron: "30 5 * * 2"
+
+permissions: {}
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Image version and name
+        id: meta
+        env:
+          GIVEN: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GIVEN:-$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Not a version: $tag"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/materialize" >> "$GITHUB_OUTPUT"
+      # During a release, the commit it runs from; every week, the files of the version being rebuilt.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag && github.ref || steps.meta.outputs.tag }}
+          persist-credentials: false
+      # The image installs the packages from npm: wait until every package of the new version is
+      # listed, give the files a minute to reach npm's network (one asked for too early can be
+      # remembered as missing for a while), then check that each one downloads.
+      - name: Wait for the packages on npm
+        env:
+          V: ${{ steps.meta.outputs.version }}
+          NEW: ${{ inputs.tag }}
+        run: |
+          names="create-materialize @materializecms/core @materializecms/db @materializecms/admin @materializecms/server @materializecms/astro @materializecms/cli"
+          for i in $(seq 1 60); do
+            missing=0
+            for n in $names; do npm view "$n@$V" version >/dev/null 2>&1 || missing=1; done
+            [ "$missing" = 0 ] && break
+            sleep 10
+          done
+          [ -z "$NEW" ] || sleep 60
+          for i in $(seq 1 60); do
+            missing=0
+            for n in $names; do
+              [ "$(curl -s -o /dev/null -w '%{http_code}' -I "https://registry.npmjs.org/$n/-/${n#*/}-$V.tgz")" = 200 ] || missing=1
+            done
+            [ "$missing" = 0 ] && exit 0
+            sleep 20
+          done
+          exit 1
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Test the image
+        env:
+          V: ${{ steps.meta.outputs.version }}
+        run: |
+          docker buildx build --load --pull --build-arg VERSION="$V" -t materialize:prova docker
+          docker run -d --name prova -p 4321:4321 materialize:prova
+          for i in $(seq 1 60); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:4321/)" = 200 ] && exit 0
+            sleep 3
+          done
+          docker logs prova
+          exit 1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: docker
+          platforms: linux/amd64,linux/arm64
+          pull: true
+          build-args: VERSION=${{ steps.meta.outputs.version }}
+          # Links the image to this repository on GitHub.
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.version }}
+            ${{ steps.meta.outputs.image }}:latest

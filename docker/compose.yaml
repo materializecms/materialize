@@ -5,7 +5,16 @@
 #   docker compose logs materialize      (the link to finish the installation in the browser)
 #
 # Caddy gets the Let's Encrypt certificate for the domain, which must already point to the server.
-# The site and its content stay in the "site" volume; updates are installed from the panel.
+# The site and its content stay in the "site" volume; updates are installed from the panel. Now and
+# then `docker compose pull && docker compose up -d` brings the security fixes of Node.js, Debian and Caddy.
+#
+# With Cloudflare (or another proxy) in front, two more lines in .env, or the sign-in limits take
+# everyone for the same visitor. The addresses are at https://www.cloudflare.com/ips/:
+#
+#   TRUSTED_PROXIES=173.245.48.0/20 103.21.244.0/22 …
+#   MATERIALIZE_TRUST_PROXY=2
+#
+# Needs Docker Compose 2.23.1 or later.
 
 services:
   materialize:
@@ -15,7 +24,8 @@ services:
       - site:/site
     environment:
       MATERIALIZE_SITE_URL: https://${DOMAIN:?Indica il dominio nel file .env, per esempio DOMAIN=example.com}
-      MATERIALIZE_TRUST_PROXY: "1"
+      # How many proxies are in front: Caddy, plus whatever is in front of Caddy.
+      MATERIALIZE_TRUST_PROXY: ${MATERIALIZE_TRUST_PROXY:-1}
       # The language of the server's messages in the logs: it or en. The panel has its own, per person.
       MATERIALIZE_LANG: ${MATERIALIZE_LANG:-it}
       # Other variables for the site go here, for example ANTHROPIC_API_KEY.
@@ -23,7 +33,9 @@ services:
   caddy:
     image: caddy:2
     restart: unless-stopped
-    command: caddy reverse-proxy --from ${DOMAIN} --to materialize:4321
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
     ports:
       - "80:80"
       - "443:443"
@@ -36,3 +48,17 @@ services:
 volumes:
   site:
   caddy:
+
+configs:
+  caddyfile:
+    # Whoever connects to Caddy is the visitor, unless it is one of the trusted proxies: only they are
+    # believed about who the visitor is. Without any, 127.0.0.1 stands for nobody.
+    content: |
+      {
+        servers {
+          trusted_proxies static ${TRUSTED_PROXIES:-127.0.0.1/32}
+        }
+      }
+      ${DOMAIN} {
+        reverse_proxy materialize:4321
+      }

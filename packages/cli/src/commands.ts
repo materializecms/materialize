@@ -27,6 +27,7 @@ import {
   pendingRestore,
   type RestoreResult,
   type Restorer,
+  replaceDatabase,
   restoreMedia,
   startServer,
   VERSION,
@@ -206,9 +207,9 @@ async function run(mode: 'dev' | 'start' | 'build', args: string[]): Promise<voi
     },
     result: async () => JSON.parse(await readFile(pending.result, 'utf8').catch(() => 'null')) as RestoreResult | null,
   }
-  // In production the first account needs the link printed below: a fresh server online cannot be
-  // claimed by whoever finds it first.
-  const setupToken = mode === 'start' ? await installCode(cwd) : undefined
+  // Where others can reach it (in production, or in development with --host), the first account needs
+  // the link printed below: a fresh server cannot be claimed by whoever finds it first.
+  const setupToken = mode === 'start' || !onlyThisComputer(host) ? await installCode(cwd) : undefined
   const server = await startServer(config, {
     updates,
     restore: restorer,
@@ -469,26 +470,17 @@ async function restore(args: string[]): Promise<void> {
     ]
     console.log(dim(`  ${parts.join(', ')}.`))
   } else if (db) {
-    const backups = join(dirname(db), 'backups')
-    await mkdir(backups, { recursive: true })
-    const p = (n: number) => String(n).padStart(2, '0')
-    const d = new Date()
-    kept = join(
-      backups,
-      `content-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}-prima-del-ripristino.db`,
-    )
-    // Made by SQLite, which also reads what is still in the write-ahead file; the images the
-    // backup uses are read before it replaces the database (one connection, opened once).
-    const current = await openDatabase(config.database)
-    await current.client.execute({ sql: 'VACUUM INTO ?', args: [kept] })
-    await current.client.execute({ sql: 'ATTACH DATABASE ? AS restored', args: [resolve(file)] })
-    const keys = (await current.client.execute('SELECT key FROM restored.media')).rows.map((r) => String(r.key))
-    await current.client.execute('DETACH DATABASE restored')
-    current.close()
-    // The write-ahead files belong to the old database.
-    await rm(`${db}-wal`, { force: true })
-    await rm(`${db}-shm`, { force: true })
-    await copyFile(resolve(file), db)
+    // The images the backup uses are read from it before it takes the database's place.
+    let keys: string[] = []
+    const done = await replaceDatabase(config.database.url, async (next) => {
+      await copyFile(resolve(file), next)
+      // One that is not ours is refused, with the reason, right after.
+      const copy = await openDatabase({ url: `file:${next}`, existing: true }).catch(() => null)
+      if (copy) keys = (await copy.client.execute('SELECT key FROM media')).rows.map((r) => String(r.key))
+      copy?.close()
+      return true
+    })
+    kept = done.kept
     // The images this database uses that are no longer in the library come back from the media copy.
     const back = await restoreMedia(db, mediaDir, keys)
     console.log(`  ${ok('✓')} ${t('Backup ripristinato: {file}', { file: relative(process.cwd(), resolve(file)) })}`)

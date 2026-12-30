@@ -110,6 +110,9 @@ export const settingsB: Record<string, string> = {
   Backup: 'Backups',
   Persone: 'People',
   'Scarica tutto': 'Download everything',
+  'Scarica il backup': 'Download the backup',
+  'Questo file contiene tutto il sito: messaggi, account e chiavi dei servizi collegati. Conferma la tua password, e tienilo in un posto sicuro.':
+    'This file holds the whole site: messages, accounts and the keys of the connected services. Confirm your password, and keep it somewhere safe.',
   'Un unico archivio con il database, tutte le immagini originali e i caratteri: da tenere fuori dal server, o per spostare il sito. Si rimette qui sotto, o con {command}.':
     'A single archive with the database, all original images and the fonts: to keep off the server, or to move the site. Restore it below, or with {command}.',
   'Un unico archivio con tutte le immagini originali e i caratteri: da tenere fuori dal server, o per spostare il sito. Si rimette qui sotto, o con {command}.':
@@ -147,6 +150,7 @@ export const settingsB: Record<string, string> = {
   'i permessi dei redattori': 'editor permissions',
   'la SEO del sito': 'the site’s SEO',
   'i reindirizzamenti': 'the redirects',
+  'i modelli delle pagine': 'the page templates',
   'le lingue del sito': 'the site’s languages',
   'i backup automatici': 'automatic backups',
   'tracciamento e cookie': 'tracking and cookies',

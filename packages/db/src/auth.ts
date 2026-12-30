@@ -1,7 +1,10 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { and, asc, count, eq, gt, lt, ne, sql } from 'drizzle-orm'
+import { and, asc, count, eq, gt, isNull, lt, lte, ne, or, sql } from 'drizzle-orm'
 import type { Db } from './database.ts'
 import { apiTokens, invites, loginAttempts, passkeys, sessions, users } from './tables.ts'
+
+/** A session left unused this long ends, whatever its expiry. */
+const SESSION_IDLE = 14 * 24 * 60 * 60 * 1000
 
 export type Role = 'admin' | 'editor'
 
@@ -16,6 +19,19 @@ export interface User {
   passkeys: number
   /** The panel's language ("it", "en"); null: the browser's. */
   locale: string | null
+}
+
+/** How many attempts a key (an email, an address) allows before it is locked. */
+export interface AttemptLimit {
+  key: string
+  threshold: number
+}
+export interface Attempt {
+  key: string
+  /** Attempts so far, this one included. */
+  failures: number
+  /** Until when this attempt locked the key, if it did. */
+  lockedUntil: Date | null
 }
 
 /** A signed-in device, as listed in Profilo → Sicurezza. */
@@ -95,6 +111,7 @@ const hashToken = (token: string) => createHash('sha256').update(token).digest('
 const hashCode = (code: string) => hashToken(code.replace(/[\s-]/g, '').toLowerCase())
 
 export function createAuthStore(db: Db) {
+  let attempts = 0
   const recountPasskeys = async (userId: string) => {
     const [row] = await db.select({ n: count() }).from(passkeys).where(eq(passkeys.userId, userId))
     await db
@@ -151,7 +168,7 @@ export function createAuthStore(db: Db) {
      * Who a session belongs to. It ends when it expires or when it has not been used for
      * `idleMs`; use is noted at most every few minutes.
      */
-    async userForSession(token: string, idleMs = Number.POSITIVE_INFINITY): Promise<User | null> {
+    async userForSession(token: string, idleMs = SESSION_IDLE): Promise<User | null> {
       const session = await db.query.sessions.findFirst({ where: eq(sessions.id, hashToken(token)) })
       if (!session) return null
       const now = Date.now()
@@ -242,9 +259,16 @@ export function createAuthStore(db: Db) {
         .where(eq(users.id, userId))
     },
 
-    /** Notes the time step of an accepted code, so the same code cannot be used again. */
-    async useStep(userId: string, step: number): Promise<void> {
-      await db.update(users).set({ totpLastStep: step }).where(eq(users.id, userId))
+    /**
+     * Notes the time step of an accepted code, so the same code cannot be used again: false when
+     * another request got there first with it.
+     */
+    async useStep(userId: string, step: number): Promise<boolean> {
+      const res = await db
+        .update(users)
+        .set({ totpLastStep: step })
+        .where(and(eq(users.id, userId), or(isNull(users.totpLastStep), lt(users.totpLastStep, step))))
+      return res.rowsAffected > 0
     },
 
     async setRecoveryCodes(userId: string, codes: string[]): Promise<void> {
@@ -259,11 +283,12 @@ export function createAuthStore(db: Db) {
       const row = await db.query.users.findFirst({ where: eq(users.id, userId) })
       const hash = hashCode(code)
       if (!row?.recoveryCodes?.includes(hash)) return false
-      await db
+      // Only if the codes are still the ones just read: sent twice at once, it works once.
+      const res = await db
         .update(users)
         .set({ recoveryCodes: row.recoveryCodes.filter((h) => h !== hash) })
-        .where(eq(users.id, userId))
-      return true
+        .where(and(eq(users.id, userId), eq(users.recoveryCodes, row.recoveryCodes)))
+      return res.rowsAffected > 0
     },
 
     // ---------- failed sign-ins ----------
@@ -275,26 +300,73 @@ export function createAuthStore(db: Db) {
     },
 
     /**
-     * Counts a failure. From `threshold` failures on, the key is locked for a time that doubles
-     * with each further failure (1, 2, 4… minutes, at most an hour). Failures are forgotten
-     * after a day without any.
+     * Counts an attempt before it is checked, as if it had failed: passwords sent all at once are
+     * counted one by one, in the database, and past the limit they are not even looked at. When it
+     * turns out good, settleAttempt takes it back.
+     *
+     * From `threshold` attempts on, the key is locked for a time that doubles with each further one
+     * (1, 2, 4… minutes, at most an hour). They are forgotten after a day without any.
      */
-    async recordFailure(key: string, threshold: number): Promise<{ failures: number; lockedUntil: Date | null }> {
+    async takeAttempt(limits: AttemptLimit[]): Promise<{ lockedUntil: Date | null; taken: Attempt[] }> {
       const now = Date.now()
-      const row = await db.query.loginAttempts.findFirst({ where: eq(loginAttempts.key, key) })
-      const fresh = !row || now - row.updatedAt.getTime() > 24 * 60 * 60_000
-      const failures = fresh ? 1 : row.failures + 1
-      const lockedUntil =
-        failures >= threshold ? new Date(now + Math.min(60, 2 ** (failures - threshold)) * 60_000) : null
-      await db
-        .insert(loginAttempts)
-        .values({ key, failures, lockedUntil, updatedAt: new Date(now) })
-        .onConflictDoUpdate({ target: loginAttempts.key, set: { failures, lockedUntil, updatedAt: new Date(now) } })
-      return { failures, lockedUntil }
+      const dayAgo = now - 24 * 60 * 60_000
+      const taken: Attempt[] = []
+      if (++attempts % 200 === 1)
+        await db
+          .delete(loginAttempts)
+          .where(
+            and(
+              lt(loginAttempts.updatedAt, new Date(dayAgo)),
+              or(isNull(loginAttempts.lockedUntil), lt(loginAttempts.lockedUntil, new Date(now))),
+            ),
+          )
+      for (const { key, threshold } of limits) {
+        const failures = sql`CASE WHEN ${loginAttempts.updatedAt} < ${dayAgo} THEN 1 ELSE ${loginAttempts.failures} + 1 END`
+        const [row] = await db
+          .insert(loginAttempts)
+          .values({
+            key,
+            failures: 1,
+            lockedUntil: threshold <= 1 ? new Date(now + 60_000) : null,
+            updatedAt: new Date(now),
+          })
+          .onConflictDoUpdate({
+            target: loginAttempts.key,
+            set: {
+              failures,
+              lockedUntil: sql`CASE WHEN ${failures} >= ${threshold} THEN ${now} + min(60, 1 << min(${failures} - ${threshold}, 6)) * 60000 END`,
+              updatedAt: new Date(now),
+            },
+            // A locked key is left as it is: nothing comes back, and the attempt is refused.
+            setWhere: or(isNull(loginAttempts.lockedUntil), lte(loginAttempts.lockedUntil, new Date(now))),
+          })
+          .returning()
+        if (!row) {
+          await this.settleAttempt(taken)
+          return { lockedUntil: (await this.lockedUntil(key)) ?? new Date(now + 1000), taken: [] }
+        }
+        taken.push({ key, failures: row.failures, lockedUntil: row.lockedUntil })
+      }
+      return { lockedUntil: null, taken }
     },
 
-    async clearFailures(key: string): Promise<void> {
-      await db.delete(loginAttempts).where(eq(loginAttempts.key, key))
+    /** The attempt was good (or never made): it no longer counts, nor does the lock it caused. */
+    async settleAttempt(taken: Attempt[], forget: string[] = []): Promise<void> {
+      for (const { key, lockedUntil } of taken) {
+        if (forget.includes(key)) await db.delete(loginAttempts).where(eq(loginAttempts.key, key))
+        else
+          await db
+            .update(loginAttempts)
+            .set({
+              failures: sql`max(0, ${loginAttempts.failures} - 1)`,
+              ...(lockedUntil
+                ? {
+                    lockedUntil: sql`CASE WHEN ${loginAttempts.lockedUntil} = ${lockedUntil.getTime()} THEN NULL ELSE ${loginAttempts.lockedUntil} END`,
+                  }
+                : {}),
+            })
+            .where(eq(loginAttempts.key, key))
+      }
     },
 
     /** A new personal access token for someone: returns the secret, which is never stored. */
@@ -326,8 +398,8 @@ export function createAuthStore(db: Db) {
     },
 
     /**
-     * Every token of someone, after a password reset: a reset is how a taken account is won back,
-     * and a token made by whoever took it must stop working with the old password.
+     * Every token of someone, when their password changes or is reset: that is how a taken account is
+     * won back, and a token made by whoever took it must stop working with the old password.
      */
     async revokeAllTokens(userId: string): Promise<number> {
       const res = await db.delete(apiTokens).where(eq(apiTokens.userId, userId))
@@ -430,17 +502,36 @@ export function createAuthStore(db: Db) {
         if (owner && owner.id !== id) throw new EmailTakenError(email)
         change.email = email
       }
+      const before = change.email || change.role ? await this.getUser(id) : null
       if (Object.keys(change).length) await db.update(users).set(change).where(eq(users.id, id))
+      // A link sent to the old address must not open the account any more.
+      if (before && change.email && change.email !== before.email) await this.dropResetLinks(id)
+      if (before?.role === 'admin' && change.role === 'editor') await this.dropInvitesBy(id)
       return this.getUser(id)
     },
 
+    /** The links for a new password still waiting for someone: what they were for is over. */
+    async dropResetLinks(userId: string): Promise<void> {
+      await db.delete(invites).where(and(eq(invites.userId, userId), eq(invites.kind, 'reset')))
+    },
+
+    /** The invitations an administrator made and nobody used: they go when the administrator does. */
+    async dropInvitesBy(userId: string): Promise<void> {
+      await db.delete(invites).where(and(eq(invites.createdBy, userId), eq(invites.kind, 'invite')))
+    },
+
     async deleteUser(id: string): Promise<boolean> {
+      await this.dropInvitesBy(id)
       return (await db.delete(users).where(eq(users.id, id))).rowsAffected > 0
     },
 
-    /** Sets a new password and signs the user out everywhere, except the session given. */
+    /**
+     * Sets a new password and signs the user out everywhere, except the session given. The links to
+     * choose another one stop working too: one of them may be why the password is being changed.
+     */
     async setPassword(id: string, passwordHash: string, keepSession?: string): Promise<void> {
       await db.update(users).set({ passwordHash }).where(eq(users.id, id))
+      await this.dropResetLinks(id)
       await db
         .delete(sessions)
         .where(and(eq(sessions.userId, id), keepSession ? ne(sessions.id, hashToken(keepSession)) : undefined))
@@ -502,9 +593,9 @@ export function createAuthStore(db: Db) {
       return (await db.delete(invites).where(eq(invites.id, id))).rowsAffected > 0
     },
 
-    /** A link works once. */
-    async consumeInvite(token: string): Promise<void> {
-      await db.delete(invites).where(eq(invites.id, hashToken(token)))
+    /** A link works once: false when it was already used, even a moment ago. */
+    async consumeInvite(token: string): Promise<boolean> {
+      return (await db.delete(invites).where(eq(invites.id, hashToken(token)))).rowsAffected > 0
     },
   }
 }

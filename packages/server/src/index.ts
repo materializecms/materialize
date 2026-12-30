@@ -31,6 +31,7 @@ export {
   pendingRestore,
   type RestoreResult,
   type Restorer,
+  replaceDatabase,
 } from './restore.ts'
 export { apiCaller, siteTools } from './tools.ts'
 

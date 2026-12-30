@@ -181,7 +181,10 @@ export const app: Record<string, string> = {
   'Cambia password': 'Change password',
   'Password attuale': 'Current password',
   'Nuova password, almeno 10 caratteri': 'New password, at least 10 characters',
-  'Gli altri dispositivi verranno disconnessi.': 'Your other devices will be signed out.',
+  'Gli altri dispositivi verranno disconnessi e i tuoi token di accesso revocati.':
+    'Your other devices will be signed out and your access tokens revoked.',
+  'Password cambiata. I token di accesso non valgono più: creane di nuovi per i programmi che li usavano':
+    'Password changed. Your access tokens no longer work: make new ones for the programs that used them',
 
   // dates
   adesso: 'just now',

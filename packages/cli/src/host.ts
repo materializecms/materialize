@@ -1,7 +1,7 @@
 /**
- * The address the server listens on. `dev` stays on this computer unless asked otherwise: a new site
- * in development has no installation code, so on a shared Wi-Fi whoever opened it first could create
- * the administrator. `start` listens everywhere (Docker, a VPS behind a proxy), protected by that code.
+ * The address the server listens on. `dev` stays on this computer unless asked otherwise: what is being
+ * worked on is nobody else's business. `start` listens everywhere (Docker, a VPS behind a proxy). When
+ * others can reach it, the first account needs the installation code, in both.
  */
 export function listenHost(mode: string, flag: string | undefined, env: string | undefined): string | undefined {
   return flag ?? env ?? (mode === 'dev' ? '127.0.0.1' : undefined)

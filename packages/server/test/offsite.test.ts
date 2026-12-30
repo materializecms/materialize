@@ -1,5 +1,5 @@
-import { randomBytes } from 'node:crypto'
-import { copyFile, mkdir, mkdtemp, readFile, rm, truncate, writeFile } from 'node:fs/promises'
+import { createCipheriv, randomBytes } from 'node:crypto'
+import { copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { openDatabase } from '@materializecms/db'
@@ -68,9 +68,9 @@ describe('encryption', () => {
   it('gives back the same bytes, also across several blocks', async () => {
     const data = randomBytes(2.5 * 1024 * 1024)
     await writeFile(join(dir, 'a'), data)
-    await encryptFile(join(dir, 'a'), join(dir, 'a.mzb'), key)
+    await encryptFile(join(dir, 'a'), join(dir, 'a.mzb'), key, 'a')
     const sealed = await readFile(join(dir, 'a.mzb'))
-    expect(sealed.subarray(0, 4).toString()).toBe('MZB1')
+    expect(sealed.subarray(0, 4).toString()).toBe('MZB2')
     expect(sealed.includes(data.subarray(0, 64))).toBe(false)
     await decryptFile(join(dir, 'a.mzb'), join(dir, 'b'), key)
     expect((await readFile(join(dir, 'b'))).equals(data)).toBe(true)
@@ -78,14 +78,14 @@ describe('encryption', () => {
 
   it('handles an empty file', async () => {
     await writeFile(join(dir, 'empty'), '')
-    await encryptFile(join(dir, 'empty'), join(dir, 'empty.mzb'), key)
+    await encryptFile(join(dir, 'empty'), join(dir, 'empty.mzb'), key, 'empty')
     await decryptFile(join(dir, 'empty.mzb'), join(dir, 'back'), key)
     expect((await readFile(join(dir, 'back'))).length).toBe(0)
   })
 
   it('refuses a wrong key, a changed byte and a file cut at a block boundary', async () => {
     await writeFile(join(dir, 'a'), randomBytes(2 * 1024 * 1024 + 10))
-    await encryptFile(join(dir, 'a'), join(dir, 'a.mzb'), key)
+    await encryptFile(join(dir, 'a'), join(dir, 'a.mzb'), key, 'a')
     const other = parseRecoveryKey(newRecoveryKey())
     await expect(decryptFile(join(dir, 'a.mzb'), join(dir, 'x'), other)).rejects.toThrow(/Chiave sbagliata|modificato/)
 
@@ -98,6 +98,30 @@ describe('encryption', () => {
     await copyFile(join(dir, 'a.mzb'), join(dir, 'cut.mzb'))
     await truncate(join(dir, 'cut.mzb'), 12 + 2 * (4 + 1024 * 1024 + 16))
     await expect(decryptFile(join(dir, 'cut.mzb'), join(dir, 'x'), key)).rejects.toThrow(/incompleto|modificato/)
+  })
+
+  it('refuses an old copy given the name of a newer one, and still reads the ones without a name', async () => {
+    await mkdir(join(dir, 'giu', 'database'), { recursive: true })
+    const at = (name: string) => join(dir, 'giu', 'database', `${name}.mzb`)
+    await writeFile(join(dir, 'a'), 'vecchio')
+    await encryptFile(join(dir, 'a'), at('content-1.db'), key, 'database/content-1.db')
+    // The whole folder, a part of it, or one file: whatever was downloaded.
+    for (const source of [join(dir, 'giu'), join(dir, 'giu', 'database'), at('content-1.db')])
+      expect(await decryptTree(source, key)).toEqual([join(dir, 'giu', 'database', 'content-1.db')])
+    await rename(at('content-1.db'), at('content-2.db'))
+    await expect(decryptTree(join(dir, 'giu'), key)).rejects.toThrow(/content-1\.db/)
+    expect(await stat(join(dir, 'giu', 'database', 'content-2.db')).catch(() => null)).toBeNull()
+
+    // As versions before 0.11 wrote them.
+    const prefix = randomBytes(8)
+    const cipher = createCipheriv('aes-256-gcm', key, Buffer.concat([prefix, Buffer.alloc(4)]))
+    cipher.setAAD(Buffer.from([1]))
+    const sealed = Buffer.concat([cipher.update('di prima'), cipher.final(), cipher.getAuthTag()])
+    const length = Buffer.alloc(4)
+    length.writeUInt32BE(8)
+    await writeFile(join(dir, 'b.mzb'), Buffer.concat([Buffer.from('MZB1'), prefix, length, sealed]))
+    await decryptTree(join(dir, 'b.mzb'), key)
+    expect(await readFile(join(dir, 'b'), 'utf8')).toBe('di prima')
   })
 
   it('reads the key with or without its mark and spaces, and refuses a wrong one', () => {
@@ -177,6 +201,41 @@ describe('the nightly copy', () => {
     expect(await readFile(join(down, 'foto.jpg'), 'utf8')).toBe('immagine')
     database.close()
   }, 20_000)
+})
+
+describe('a service whose list never ends', () => {
+  it('is left alone, instead of being followed forever', async () => {
+    const { createServer } = await import('node:http')
+    const { createS3Storage, createWebDavStorage } = await import('../src/remote-storage.ts')
+    let asked = 0
+    const server = createServer((req, res) => {
+      asked++
+      const path = (req.url ?? '').split('?')[0] ?? ''
+      if (req.method === 'PROPFIND')
+        // Every folder holds another one.
+        return res
+          .writeHead(207)
+          .end(
+            `<d:multistatus xmlns:d="DAV:"><d:response><d:href>${path}a/</d:href><d:collection/></d:response></d:multistatus>`,
+          )
+      // Every page says there is another, the same.
+      res.end(
+        '<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>x</NextContinuationToken></ListBucketResult>',
+      )
+    })
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+    const { port } = server.address() as { port: number }
+    try {
+      const url = `http://127.0.0.1:${port}`
+      const dav = createWebDavStorage({ url: `${url}/dav`, user: 'u', password: 'p' })
+      await expect(dav.list('')).rejects.toThrow()
+      const s3 = createS3Storage({ endpoint: url, region: 'x', bucket: 'b', accessKeyId: 'k', secretAccessKey: 's' })
+      await expect(s3.list('')).rejects.toThrow()
+      expect(asked).toBeLessThan(30)
+    } finally {
+      server.close()
+    }
+  })
 })
 
 describe('WebDAV listing', () => {

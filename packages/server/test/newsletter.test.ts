@@ -289,6 +289,60 @@ describe('sending a newsletter', () => {
     expect((await admin('GET', `/api/newsletters/${draft.id}`)).body.status).toBe('sent')
   })
 
+  it('leaves from a person in the panel, never from a token', async () => {
+    const { id } = (await admin('POST', '/api/newsletters', { subject: 'Novità' })).body
+    const { token } = (await admin('POST', '/api/tokens', { name: 'Script' })).body
+    const call = (method: string, path: string, json: unknown = {}) =>
+      app.request(`/api/newsletters/${id}/${path}`, {
+        method,
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify(json),
+      })
+    for (const [method, path] of [
+      ['POST', 'send'],
+      ['POST', 'test'],
+      ['PUT', 'schedule'],
+    ] as const)
+      expect((await call(method, path)).status).toBe(403)
+  })
+
+  it('without the site’s address, links follow an administrator, never the Host of a request', async () => {
+    const previous = { app, database }
+    database = await openDatabase({ url: ':memory:' })
+    app = createApp({ config: () => ({ ...config, site: { name: 'Studio Rossi' } }), database })
+    try {
+      const boss = client()
+      await boss('POST', '/api/setup', { email: 'a@example.com', name: 'A', password: 'una-password-lunga' })
+      const invite = (await boss('POST', '/api/users/invites', { email: 'e@example.com', role: 'editor' })).body
+      const editor = client()
+      const accept = { name: 'E', password: 'password-editor' }
+      await editor('POST', `/api/invites/${invite.link.split('/').pop()}/accept`, accept)
+      await boss('PUT', '/api/mail', {
+        mail: { host: '127.0.0.1', port: 1, security: 'none', user: '', from: 'a@example.com', to: 'a@example.com' },
+      })
+      const { id } = (await editor('POST', '/api/newsletters', { subject: 'Novità' })).body
+      const plan = (who: typeof boss, host: string) =>
+        who(
+          'PUT',
+          `http://${host}/api/newsletters/${id}/schedule`,
+          { at: new Date(Date.now() + 3_600_000).toISOString() },
+          { origin: `http://${host}` },
+        )
+      const saved = async () =>
+        (await database.client.execute("SELECT value FROM settings WHERE key = 'newsletter'")).rows[0]?.value ?? null
+      expect((await plan(editor, 'evil.example')).status).toBe(409)
+      expect(await saved()).toBeNull()
+      expect((await plan(boss, 'studiorossi.example')).status).toBe(200)
+      expect(String(await saved())).toContain('http://studiorossi.example')
+      await boss('PUT', `/api/newsletters/${id}/schedule`, { at: null })
+      expect((await plan(editor, 'evil.example')).status).toBe(200)
+      expect(String(await saved())).not.toContain('evil')
+    } finally {
+      database.close()
+      ;({ app, database } = previous)
+    }
+  })
+
   it('keeps the email readable: inline styles, absolute pictures, the footer', () => {
     const html = newsletterHtml({
       site: 'Studio Rossi',

@@ -14,6 +14,7 @@ import {
 } from 'lucide-react'
 import { type ReactNode, useState } from 'react'
 import { useSession } from '../app/context.ts'
+import { PasswordDialog } from '../components/PasswordDialog.tsx'
 import { Button, cx, Dialog, EmptyState, IconButton, Segmented, Spinner, Switch, toast } from '../components/ui.tsx'
 import { type ActivityEntry, api, type SecurityCheck } from '../lib/api.ts'
 import { fullDate, relativeTime, whenDate } from '../lib/format.ts'
@@ -37,6 +38,7 @@ const SETTINGS = (): Record<string, string> => ({
   editorial: t('i permessi dei redattori'),
   seo: t('la SEO del sito'),
   redirects: t('i reindirizzamenti'),
+  templates: t('i modelli delle pagine'),
   languages: t('le lingue del sito'),
   backups: t('i backup automatici'),
   tracking: t('tracciamento e cookie'),
@@ -592,6 +594,8 @@ function BackupsSection() {
   const queryClient = useQueryClient()
   const query = useQuery({ queryKey: ['backups'], queryFn: api.backups })
   const [busy, setBusy] = useState(false)
+  /** What to download once the password is confirmed: a backup's name, or "archive" for everything. */
+  const [download, setDownload] = useState<string | null>(null)
   if (!query.data) return <Spinner />
   const data = query.data
   const refresh = () => {
@@ -626,18 +630,29 @@ function BackupsSection() {
                 )}
           </p>
         </div>
-        <a
-          href="/api/backups/archive"
-          download
-          className={linkButton}
-          onClick={() => {
-            toast(t('L’archivio si sta preparando: il download parte tra poco'))
-            setTimeout(refresh, 3000)
-          }}
-        >
+        <button type="button" className={linkButton} onClick={() => setDownload('archive')}>
           <Download /> {t('Scarica tutto')}
-        </a>
+        </button>
       </div>
+      <PasswordDialog
+        open={download !== null}
+        title={download === 'archive' ? t('Scarica tutto') : t('Scarica il backup')}
+        text={t(
+          'Questo file contiene tutto il sito: messaggi, account e chiavi dei servizi collegati. Conferma la tua password, e tienilo in un posto sicuro.',
+        )}
+        label={t('Scarica')}
+        onClose={() => setDownload(null)}
+        onConfirm={async (password) => {
+          const { ticket } = await api.backupTicket(password)
+          const link = document.createElement('a')
+          link.href = `/api/backups/${encodeURIComponent(download ?? '')}?ticket=${encodeURIComponent(ticket)}`
+          link.download = download === 'archive' ? '' : (download ?? '')
+          link.click()
+          if (download === 'archive') toast(t('L’archivio si sta preparando: il download parte tra poco'))
+          setDownload(null)
+          setTimeout(refresh, 3000)
+        }}
+      />
       <RestoreCard state={data.restore} />
       <OffsiteBackup />
       {!data.available ? (
@@ -708,13 +723,13 @@ function BackupsSection() {
                       {relativeTime(b.createdAt)} · {size(b.size)}
                     </div>
                   </div>
-                  <a
-                    href={`/api/backups/${encodeURIComponent(b.name)}`}
-                    download={b.name}
+                  <button
+                    type="button"
+                    onClick={() => setDownload(b.name)}
                     className="inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-[13px] font-medium text-fg2 hover:bg-hover hover:text-fg [&_svg]:size-3.5"
                   >
                     <Download /> {t('Scarica')}
-                  </a>
+                  </button>
                   <IconButton
                     label={t('Elimina {name}', { name: b.name })}
                     className="hover:text-danger"

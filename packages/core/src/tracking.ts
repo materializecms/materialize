@@ -193,7 +193,7 @@ export function trackingHtml(
   }
   const categories = (['analytics', 'marketing'] as const).filter((c) => blocks.some((b) => b.category === c))
   out.push(
-    `<style>${bannerCss(options.accent ?? '#111111', t.banner?.position ?? 'bottom')}</style>`,
+    `<style>${bannerCss(safeAccent(options.accent), t.banner?.position ?? 'bottom')}</style>`,
     `<script>${CONSENT_SCRIPT}(${json({
       ask,
       texts,
@@ -349,6 +349,9 @@ const CONSENT_SCRIPT = `(function (cfg) {
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ready)
   else ready()
 })`
+
+/** The banner's color sits in a <style> element: only characters a color is made of. */
+const safeAccent = (v: string | undefined) => (v && /^[\w#\s.,%()/+-]{3,140}$/.test(v) ? v : '#111111')
 
 function bannerCss(accent: string, position: 'bottom' | 'corner'): string {
   const place =

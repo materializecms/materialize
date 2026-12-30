@@ -4,7 +4,7 @@
 
 The items in the **Content** menu are the site's **collections**. Every new site has two: **Pages** and **Articoli** (the blog). Depending on the site there can be others, such as Projects or Team. Each item in a collection has its own fields: title, text, images, dates, links to other items.
 
-Collections and fields beyond Pages and Articoli are added by whoever develops the site, in `materialize.config.ts` (see the [README](../../README.md#lo-schema-è-codice)). People who write content find them ready in the panel.
+Collections and fields beyond Pages and Articoli are added by whoever develops the site, in `materialize.config.ts` (see the [README](../../README.md#the-schema-is-code)). People who write content find them ready in the panel.
 
 ## Articles
 

@@ -1,12 +1,12 @@
 import { createHmac } from 'node:crypto'
-import { mkdtemp, readdir, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { defineCollection, defineConfig, f } from '@materializecms/core'
 import { type Database, openDatabase } from '@materializecms/db'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { spamReason } from '../src/forms.ts'
+import { removeFiles, spamReason, uploadPath } from '../src/forms.ts'
 import { createApp } from '../src/index.ts'
 import { t } from '../src/t.ts'
 
@@ -88,8 +88,8 @@ const send = (data: Record<string, string>, form = 'contatti') =>
 
 let admin: ReturnType<typeof client>
 
-async function publish(page: unknown) {
-  const doc = (await admin('POST', '/api/collections/pages', { data: { title: 'Contatti', page } })).body
+async function publish(page: unknown, title = 'Contatti') {
+  const doc = (await admin('POST', '/api/collections/pages', { data: { title, page } })).body
   const res = await admin('POST', `/api/documents/${doc.id}/publish`)
   expect(res.status).toBe(200)
   return doc.id as string
@@ -227,6 +227,12 @@ describe('forms', () => {
     const raw = await app.request('/api/submissions/export.csv', { headers: { cookie: csv.cookie } })
     expect([...new Uint8Array(await raw.arrayBuffer()).slice(0, 3)]).toEqual([0xef, 0xbb, 0xbf])
     expect(text).toContain(`"'=HYPERLINK(""x"")"`)
+    // Nor after a separator: a spreadsheet that expects another one splits the cell there.
+    await send({ nome: 'a\r=1+1', email: 'mia@example.com', privacy: 'on' })
+    await send({ nome: 'b;=1+1;-2', email: 'pia@example.com', privacy: 'on' })
+    const more = String((await admin('GET', '/api/submissions/export.csv')).body)
+    expect(more).toContain(`"a\r'=1+1"`)
+    expect(more).toContain(`"b;'=1+1;'-2"`)
     // A download link says its language in the address: the columns follow it.
     const english = await app.request('/api/submissions/export.csv?lang=en', { headers: { cookie: csv.cookie } })
     expect((await english.text()).split('\r\n')[0]).toContain('Date,Form,Page')
@@ -339,6 +345,79 @@ describe('forms', () => {
       data: { title: 'Contatti', page: formPage({ name: 'Preventivi' }) },
     })
     expect(renamed.status).toBe(200)
+  })
+
+  it('cannot be taken over by a copy with the same id on another page', async () => {
+    const { body: invite } = await admin('POST', '/api/users/invites', { email: 'e@prova.example', role: 'editor' })
+    const editor = client()
+    const accept = { name: 'Eva', password: 'password-editor' }
+    await editor('POST', `/api/invites/${invite.link.split('/').pop()}/accept`, accept)
+    const copy = formPage({ name: 'Copia', subject: 'Copia' })
+    ;(copy[0] as { children: { children: unknown[] }[] }).children[0]?.children.splice(1)
+    const { id } = (await editor('POST', '/api/collections/pages', { data: { title: 'Prima', page: copy } })).body
+    expect((await editor('POST', `/api/documents/${id}/publish`)).status).toBe(200)
+    await publish(formPage({ to: 'ordini@prova.example' }))
+
+    expect((await send({ nome: 'Luca' })).status).toBe(422)
+    expect((await send({ nome: 'Luca', email: 'luca@example.com', privacy: 'on' })).status).toBe(200)
+    expect((await admin('GET', '/api/submissions')).body.items[0].formName).toBe('Contatti')
+  })
+
+  it('keep working when another page holds something odd', async () => {
+    await publish(formPage())
+    await publish(
+      [
+        { id: 'x1', type: 'frame', component: 'constructor', children: [] },
+        { id: 'x2', type: 'text', text: 5, runs: [{ t: 7 }], href: {} },
+        {
+          id: 'x3',
+          type: 'frame',
+          form: { name: 5, autoReply: 'x' },
+          children: [{ id: 'x4', type: 'input', text: 3 }],
+        },
+      ],
+      'Strana',
+    )
+    expect((await send({ nome: 'Luca', email: 'luca@example.com', privacy: 'on' })).status).toBe(200)
+    expect((await send({ x: '1' }, 'x3')).status).toBe(200)
+  })
+
+  it('answers an empty message, whatever it is made of', async () => {
+    for (const body of ['null', '"ciao"', '{'])
+      expect(
+        (
+          await app.request('/api/forms/contatti', {
+            method: 'POST',
+            headers: { origin: 'http://localhost', 'content-type': 'application/json' },
+            body,
+          })
+        ).status,
+      ).toBe(200)
+  })
+
+  it('reads an endless file name in a moment', async () => {
+    await publish(formPage())
+    const form = new FormData()
+    for (const [k, v] of Object.entries({ _t: '9000', email: 'luca@example.com', privacy: 'on' })) form.set(k, v)
+    form.set('allegato', new File(['%PDF'], `${'-'.repeat(200_000)}x.pdf`, { type: 'application/pdf' }))
+    const start = Date.now()
+    const headers = { origin: 'http://localhost', accept: 'application/json' }
+    expect((await app.request('/api/forms/contatti', { method: 'POST', headers, body: form })).status).toBe(200)
+    expect(Date.now() - start).toBeLessThan(1500)
+    const [m] = (await admin('GET', '/api/submissions')).body.items
+    expect(m.files[0].name.length).toBeLessThanOrEqual(200)
+  })
+
+  it('deleting a message never reaches outside its folder', async () => {
+    const outside = join(dir, 'importante')
+    await mkdir(outside)
+    await writeFile(join(outside, 'file.txt'), 'x')
+    expect((await admin('DELETE', '/api/submissions/..%2Fimportante')).status).toBe(404)
+    expect(await readdir(outside)).toEqual(['file.txt'])
+    await removeFiles(join(dir, 'uploads'), '../importante')
+    expect(await readdir(outside)).toEqual(['file.txt'])
+    expect(uploadPath(join(dir, 'uploads'), '../importante/file.txt')).toBeNull()
+    expect(uploadPath(join(dir, 'uploads'), '.')).toBeNull()
   })
 
   it('takes a form the site built by hand as it comes', async () => {

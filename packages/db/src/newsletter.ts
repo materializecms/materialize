@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { and, asc, count, desc, eq, inArray, isNotNull, like, lte, or, sql } from 'drizzle-orm'
 import type { Db } from './database.ts'
+import { from, rows as rowsOf } from './limits.ts'
 import { newsletterSends, newsletters, subscribers } from './tables.ts'
 
 export type SubscriberStatus = 'pending' | 'active' | 'unsubscribed'
@@ -165,8 +166,8 @@ export function createNewsletterStore(db: Db) {
         .from(subscribers)
         .where(where)
         .orderBy(desc(subscribers.createdAt))
-        .limit(options.limit ?? 50)
-        .offset(options.offset ?? 0)
+        .limit(rowsOf(options.limit, 50))
+        .offset(from(options.offset))
       const [total] = await db.select({ n: count() }).from(subscribers).where(where)
       const rows = await db
         .select({ status: subscribers.status, n: count() })

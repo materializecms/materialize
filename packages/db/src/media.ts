@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { count, desc, eq, like, or, sql } from 'drizzle-orm'
 import type { Db } from './database.ts'
+import { from, rows as rowsOf } from './limits.ts'
 import { documents, media } from './tables.ts'
 
 export type MediaAsset = typeof media.$inferSelect
@@ -21,8 +22,8 @@ export function createMediaStore(db: Db) {
         .from(media)
         .where(where)
         .orderBy(desc(media.createdAt), desc(sql`rowid`))
-        .limit(Math.min(options.limit ?? 60, 200))
-        .offset(options.offset ?? 0)
+        .limit(rowsOf(options.limit, 60))
+        .offset(from(options.offset))
       const [total] = await db.select({ n: count() }).from(media).where(where)
       return { items, total: total?.n ?? 0 }
     },

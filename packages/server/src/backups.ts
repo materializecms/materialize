@@ -1,4 +1,4 @@
-import { copyFile, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import type { Database } from '@materializecms/db'
 
@@ -71,13 +71,15 @@ export function createBackups(database: Database, mediaDir: () => string) {
     async create(tag?: string): Promise<Backup> {
       const dir = folder()
       if (!dir) throw new Error('Backups need a local database')
-      await mkdir(dir, { recursive: true })
+      // Everyone's messages and accounts: for this user of the computer only.
+      await mkdir(dir, { recursive: true, mode: 0o700 })
       const base = `content-${stamp()}${tag ? `-${tag}` : ''}`
       let name = `${base}.db`
       // Two copies in the same second keep both.
       for (let i = 2; await stat(join(dir, name)).catch(() => null); i++) name = `${base}-${i}.db`
       const path = join(dir, name)
       await database.client.execute({ sql: 'VACUUM INTO ?', args: [path] })
+      await chmod(path, 0o600)
       const s = await stat(path)
       return { name, size: s.size, createdAt: s.mtime }
     },

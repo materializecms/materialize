@@ -9,7 +9,7 @@
 
 There is always at least one administrator: you can't remove or demote the last one.
 
-**Editors change content only**: with this switch, in **People**, editors can change text and images but not the layout. The server enforces it too, not just the panel.
+**Editors change content only**: with this switch, in **People**, editors can change text and images but not the layout, nor the page templates. A new page starts empty or as a copy of an existing one. The server enforces it too, not just the panel.
 
 ## Inviting someone
 
@@ -24,11 +24,13 @@ From a person's **⋯** menu, an administrator can change their role, fix their 
 
 Click the circle with your initial, top right, and open **Your profile**: name, email (you need your current password to change it) and password, at least 10 characters long.
 
+A new password signs out your other devices, cancels the links for a new password already sent, and revokes your access tokens: whoever got in with the old password is out. Then create new tokens for the programs that use them.
+
 ## Two-step verification
 
 On top of your password, you enter a 6-digit code from an app on your phone (Google Authenticator, 1Password, Authy…). Even someone who finds out your password can't get in.
 
-1. Go to **Your profile → Security** and turn on verification.
+1. Go to **Your profile → Security**, turn on verification and confirm your password.
 2. Scan the QR code with the app and type the code it shows.
 3. **Save the backup codes** somewhere safe. Each one works once, and you need them if you lose your phone.
 
@@ -42,7 +44,7 @@ With a **passkey** you sign in with Face ID, Touch ID, Windows Hello or the devi
 2. Type your password, then confirm on the device (fingerprint, face or PIN).
 3. Next time, press **Sign in with a passkey**, or pick it from the email field's suggestions.
 
-You can add more than one, for example on your phone and your computer, and remove them on the same tab. A passkey counts as a second step: if the site requires two-step verification, the passkey is enough, with no codes. Someone with passkeys only who tries to sign in with the password is asked to use the passkey.
+You can add more than one, for example on your phone and your computer, and remove them on the same tab, with your password. A passkey counts as a second step: if the site requires two-step verification, the passkey is enough, with no codes. Someone with passkeys only who tries to sign in with the password is asked to use the passkey.
 
 Online, passkeys need the site's address set on the server (`MATERIALIZE_SITE_URL`, already there with Docker and the VPS installation). If someone loses their device, an administrator can go to **People → ⋯ → Turn off two-step verification**, which removes their passkeys too.
 
@@ -50,7 +52,8 @@ On the same tab you see the **devices** signed in to your account, and you can s
 
 ## Automatic protection
 
-- After 5 failed sign-in attempts for the same email, or 20 from the same address, sign-in **pauses for a while**: one minute, then two, four… up to an hour. This also applies to emails that don't exist, so nobody can find out who has an account.
+- After 5 failed sign-in attempts for the same email, or 20 for any email, whoever is trying **has to wait**: one minute, then two, four… up to an hour. Only the address the attempts come from is paused, so nobody can keep you out of your site by getting your password wrong on purpose. After 50 failures on the same email, wherever they come from, the pause applies to everyone: a passkey still works. The same goes for emails that don't exist, so nobody can find out who has an account.
+- Inside the panel too, the current password can be tried only a few times before a pause.
 - The panel blocks requests that come from other sites, and protects passwords with an algorithm that is slow to crack.
 
 ## Settings → Protection

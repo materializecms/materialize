@@ -20,7 +20,19 @@ Updates never touch your content or the site's files (layouts, blocks, configura
 
 ### Updating the VPS system
 
-Security updates for Debian or Ubuntu install by themselves: the installer turned them on. Bigger system upgrades are still up to you, every so often.
+Security updates for Debian or Ubuntu install by themselves, and so do the new versions of Node.js and Caddy: the installer turned them on. When Node.js changes, the site restarts by itself, in a few seconds. Bigger system upgrades are still up to you, every so often.
+
+> On a VPS set up before version 0.11, Node.js and Caddy stay as they are. Run the installation command again once to turn their updates on: the site isn't touched.
+
+### Updating Docker
+
+Updates from the panel change Materialize, not the image around it (Node.js, Debian) or Caddy. The image is rebuilt every week with their security fixes. Every now and then, in the folder with `compose.yaml` and `.env`:
+
+```bash
+docker compose pull && docker compose up -d
+```
+
+The site starts again from the volume, with the version it had.
 
 ## Backups
 
@@ -28,7 +40,7 @@ In **Settings → Backups**:
 
 - **Automatic daily backups** of the database, with **How many copies to keep**;
 - a copy of all uploaded images, which keeps deleted files for at least 30 days;
-- **Download everything**: a single `.tar.gz` archive with the database, media and fonts, to keep on your computer;
+- **Download everything**: a single `.tar.gz` archive with the database, media and fonts, to keep on your computer. It asks for your password, and so does downloading a single backup: inside are the visitors' messages, the accounts and the keys of the connected services;
 - **Off-server copy**: the real protection, see below.
 
 Before every update, Materialize makes an extra backup anyway.
@@ -100,6 +112,6 @@ The file can be a database backup (`content-….db`, in the site's `.materialize
 If the server is lost, install Materialize on a new server, then:
 
 1. **Download** the backup folder from the external storage: from the service's console, from the Nextcloud client, or with [rclone](https://rclone.org).
-2. **Decrypt it**, in the site's folder: `npx materialize decrypt <downloaded folder> --key mzk1-…`. The decrypted files appear next to the encrypted ones, and the command tells you which database to restore.
+2. **Decrypt it**, in the site's folder: `npx materialize decrypt <downloaded folder> --key mzk1-…`. The decrypted files appear next to the encrypted ones, and the command tells you which database to restore. Don't rename the files first: each copy is tied to its own name, and one with another name is refused. Copies made from version 0.11 on need that version or a later one to be decrypted.
 3. **Restore the database** with `npx materialize restore …/database/content-….db`, with the server stopped.
 4. **Copy** the decrypted `media` and `fonts` folders into the site's `.materialize/` folder.

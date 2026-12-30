@@ -236,9 +236,12 @@ describe('passkeys', () => {
     expect(password).toMatchObject({ status: 403, body: { error: { code: 'passkey_required' } } })
     // Its only passkey cannot go while the site requires a second step.
     const [first] = (await admin('GET', '/api/auth/security')).body.passkeys
-    expect((await admin('DELETE', `/api/auth/passkeys/${first.id}`)).status).toBe(409)
+    const remove = (password: string) => admin('DELETE', `/api/auth/passkeys/${first.id}`, { password })
+    expect((await remove(PASSWORD)).status).toBe(409)
 
     await admin('PUT', '/api/security', { requireTwoFactor: false })
+    // Nor by someone at a computer left open.
+    expect((await remove('sbagliata')).status).toBe(422)
     const people = (await admin('GET', '/api/users')).body.users as { id: string; email: string }[]
     const elena = people.find((p) => p.email === 'elena@example.com')
     expect((await admin('DELETE', `/api/users/${elena?.id}/two-factor`)).status).toBe(200)

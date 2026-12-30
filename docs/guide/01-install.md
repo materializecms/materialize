@@ -54,7 +54,7 @@ docker compose up -d
 docker compose logs materialize
 ```
 
-The `.env` file remembers the domain. Docker reads it by itself on every command run in the same folder. The last command shows the link to finish the installation, at the domain's address. The server's messages are in Italian; for English, add `MATERIALIZE_LANG=en` to the `.env` file. The site and its content live in the `site` volume, so you can stop, update, or recreate the containers without losing anything.
+The `.env` file remembers the domain. Docker reads it by itself on every command run in the same folder. The last command shows the link to finish the installation, at the domain's address. The server's messages are in Italian; for English, add `MATERIALIZE_LANG=en` to the `.env` file. The site and its content live in the `site` volume, so you can stop, update, or recreate the containers without losing anything. Docker Compose 2.23.1 or later is needed (`docker compose version` tells you yours). With Cloudflare in front, two more lines go in the `.env` file: see the [security guide](../security.md#3-cloudflare).
 
 ## On your computer
 
@@ -71,7 +71,7 @@ cd my-site
 npm run dev
 ```
 
-and open `http://localhost:4321/admin`. On your computer you don't need the installation link. In development the site can only be reached from your computer, so no one else on a shared Wi-Fi can open it and become the administrator before you. To try it from your phone on the same network, start it with `npm run dev -- --host 0.0.0.0`.
+and open `http://localhost:4321/admin`. On your computer you don't need the installation link. In development the site can only be reached from your computer, so no one else on a shared Wi-Fi can open it and become the administrator before you. To try it from your phone on the same network, start it with `npm run dev -- --host 0.0.0.0`: then others on the network can reach it too, so creating the administrator needs the link the terminal prints. Do it only on a network you trust, and never on a server.
 
 The terminal speaks the system's language: Italian on an Italian computer, English otherwise. To choose it by hand, set `MATERIALIZE_LANG=en` (or `it`) in the environment, for example with `export MATERIALIZE_LANG=en` in your `~/.zshrc` file.
 

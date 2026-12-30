@@ -9,7 +9,7 @@
 
 C'è sempre almeno un amministratore: l'ultimo non si può togliere né declassare.
 
-**I redattori modificano solo i contenuti**: con questo interruttore, in **Persone**, gli editor possono cambiare testi e immagini ma non l'impaginazione. Il controllo vale anche sul server, non solo nel pannello.
+**I redattori modificano solo i contenuti**: con questo interruttore, in **Persone**, gli editor possono cambiare testi e immagini ma non l'impaginazione, né i modelli delle pagine. Una pagina nuova parte vuota o come copia di una che c'è già. Il controllo vale anche sul server, non solo nel pannello.
 
 ## Invitare una persona
 
@@ -24,11 +24,13 @@ Dal menu **⋯** di una persona un amministratore può cambiare ruolo, corregger
 
 Dal cerchio con la tua iniziale, in alto a destra, apri **Il tuo profilo**: nome, email (per cambiarla serve la password attuale) e password, di almeno 10 caratteri.
 
+Una password nuova disconnette gli altri dispositivi, annulla i link per una nuova password già mandati e revoca i tuoi token di accesso: chi era entrato con la vecchia resta fuori. Poi crea token nuovi per i programmi che li usano.
+
 ## Verifica in due passaggi
 
 Oltre alla password, un codice di 6 cifre da un'app sul telefono (Google Authenticator, 1Password, Authy…). Anche chi scopre la tua password non può entrare.
 
-1. **Il tuo profilo → Sicurezza** → attiva la verifica.
+1. **Il tuo profilo → Sicurezza** → attiva la verifica e conferma la password.
 2. Inquadra il codice QR con l'app e scrivi il codice che mostra.
 3. **Salva i codici di riserva** in un posto sicuro: ognuno vale una volta e serve se perdi il telefono.
 
@@ -42,7 +44,7 @@ Con una **passkey** entri con Face ID, Touch ID, Windows Hello o il PIN del disp
 2. Scrivi la tua password, poi conferma sul dispositivo (impronta, volto o PIN).
 3. Al prossimo accesso premi **Accedi con una passkey**, oppure sceglila dai suggerimenti del campo email.
 
-Puoi aggiungerne più di una, per esempio sul telefono e sul computer, e toglierle dalla stessa scheda. Una passkey vale come secondo passaggio: se il sito richiede la verifica in due passaggi, basta la passkey, senza codici. Chi ha solo passkey e prova a entrare con la password riceve l'invito a usare la passkey.
+Puoi aggiungerne più di una, per esempio sul telefono e sul computer, e toglierle dalla stessa scheda, con la password. Una passkey vale come secondo passaggio: se il sito richiede la verifica in due passaggi, basta la passkey, senza codici. Chi ha solo passkey e prova a entrare con la password riceve l'invito a usare la passkey.
 
 Online le passkey richiedono l'indirizzo del sito impostato sul server (`MATERIALIZE_SITE_URL`, già presente con Docker e con l'installazione su VPS). Se una persona perde il dispositivo, un amministratore da **Persone → ⋯ → Disattiva la verifica in due passaggi** toglie anche le sue passkey.
 
@@ -50,7 +52,8 @@ Nella stessa scheda vedi i **dispositivi** collegati al tuo account e puoi disco
 
 ## Protezioni automatiche
 
-- Dopo 5 tentativi di accesso sbagliati per la stessa email, o 20 dallo stesso indirizzo, l'accesso si **ferma per un po'**: un minuto, poi due, quattro… fino a un'ora. Vale anche per le email che non esistono, così nessuno può scoprire chi è registrato.
+- Dopo 5 tentativi di accesso sbagliati per la stessa email, o 20 per email qualsiasi, chi sta provando **deve aspettare**: un minuto, poi due, quattro… fino a un'ora. Si ferma solo l'indirizzo da cui partono i tentativi, così nessuno può tenerti fuori dal tuo sito sbagliando apposta la tua password. Dopo 50 errori sulla stessa email, da ovunque arrivino, la pausa vale per tutti: una passkey funziona lo stesso. Vale anche per le email che non esistono, così nessuno può scoprire chi è registrato.
+- Anche dentro il pannello la password attuale si può provare solo poche volte prima di una pausa.
 - Il pannello blocca le richieste che arrivano da altri siti e protegge le password con un algoritmo lento da decifrare.
 
 ## Impostazioni → Protezione

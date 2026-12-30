@@ -1,3 +1,6 @@
+import { chmod, mkdir, mkdtemp, rm, stat } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   type AuthStore,
@@ -110,6 +113,28 @@ describe('documents', () => {
     expect(await content.remove(doc.id)).toBe(true)
     expect(await content.get(doc.id)).toBeNull()
     expect(await content.revisions(doc.id)).toEqual([])
+  })
+})
+
+describe('files', () => {
+  it('can be read only by who runs the site', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'mz-db-'))
+    const url = `file:${join(dir, 'content.db')}`
+    const mode = async (name: string) => (await stat(join(dir, name))).mode & 0o777
+    try {
+      const made = await openDatabase({ url })
+      expect(await mode('content.db')).toBe(0o600)
+      expect(await mode('content.db-wal')).toBe(0o600)
+      made.close()
+      // One made by an earlier version, open to the whole computer.
+      await chmod(join(dir, 'content.db'), 0o644)
+      await mkdir(join(dir, 'backups'), { mode: 0o755 })
+      ;(await openDatabase({ url })).close()
+      expect(await mode('content.db')).toBe(0o640)
+      expect(await mode('backups')).toBe(0o750)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })
 

@@ -31,6 +31,7 @@ import { currentLang, intlLocaleOf, isLang, type Lang } from '@materializecms/co
 import { senderDomain } from '@materializecms/core/mail'
 import {
   type Component,
+  componentInItself,
   expandComponents,
   expandGlobals,
   type FormDefinition,
@@ -112,6 +113,7 @@ import {
   saveFiles,
   sendWebhook,
   spamReason,
+  uploadPath,
 } from './forms.ts'
 import { requestLang, useProfileLang, withLang } from './lang.ts'
 import {
@@ -150,8 +152,9 @@ import { ArchiveError, checkArchive, type Restorer, receiveArchive } from './res
 import { statusPage } from './status-page.ts'
 import { studioSystem, studioTools } from './studio.ts'
 import { t } from './t.ts'
-import { apiCaller, assistantTools, contentTools, pageTools, type SiteSchema } from './tools.ts'
+import { apiCaller, assistantTools, contentTools, pageTools, type SiteSchema, ToolError } from './tools.ts'
 import { newSecret, otpauthUri, recoveryCodes, verifyCode } from './totp.ts'
+import { networkOf, plainAddress } from './visitor.ts'
 import { type Fetcher, readRest, readWxr, WordPressError, type WpSite } from './wordpress.ts'
 import {
   fold,
@@ -170,11 +173,14 @@ import {
 export const VERSION: string = createRequire(import.meta.url)('../package.json').version
 const SESSION_COOKIE = 'mz_session'
 const SESSION_TTL = 30 * 24 * 60 * 60 * 1000
-/** A session left unused this long ends, whatever its expiry. */
-const SESSION_IDLE = 14 * 24 * 60 * 60 * 1000
-/** Failed sign-ins before a pause: per email (one account), and per address (one attacker, many accounts). */
+/**
+ * Failed sign-ins before a pause: for an email from one address, for the address (one attacker, many
+ * accounts), and for the email from anywhere. The last one is high: a pause that a few wrong
+ * passwords bring on the whole account would let anyone keep its owner out.
+ */
 const EMAIL_THRESHOLD = 5
 const IP_THRESHOLD = 20
+const ACCOUNT_THRESHOLD = 50
 /** A password accepted, the code still to come: how long the second step may take. */
 const CHALLENGE_TTL = 5 * 60 * 1000
 /** Checked against when an email has no account, so both answers take as long. */
@@ -193,24 +199,33 @@ const linkPath = (token: string) => `/admin/_invite/${token}`
 type Env = { Variables: { user: User; viaToken?: boolean } }
 
 /**
+ * Marks the calls the AI makes for someone (the assistant, the dashboard requests, MCP with the
+ * panel's cookie): they can do what a personal token can, never more, since the AI may be following
+ * something it read on a page. Sending it can only take permissions away, so it needs no proof.
+ */
+const AI_HEADER = 'x-mz-ai'
+
+/**
  * The custom code blocks in a document (it runs on the public site) and where its forms send
- * their messages: only admins may change them.
+ * their messages: only admins may change them. Every one counts, however its id is written or
+ * missing: the page gives it one when it is drawn.
  */
 function embedsOf(value: unknown, out: string[] = []): string[] {
   if (Array.isArray(value)) for (const v of value) embedsOf(v, out)
   else if (value && typeof value === 'object') {
     const node = value as Record<string, unknown>
-    if (node.type === 'embed' && typeof node.id === 'string') out.push(`${node.id}:${String(node.html ?? '')}`)
+    const id = JSON.stringify(node.id ?? null)
+    if (node.type === 'embed') out.push(`embed:${id}:${String(node.html ?? '')}`)
     // Where a form's messages go, and the email it sends back to whoever writes (to any address a
     // visitor types): someone who only edits pages must not divert them or write that email.
     const form = node.form as { to?: string; webhook?: string; autoReply?: unknown } | null | undefined
-    if (form && typeof node.id === 'string' && (form.to || form.webhook || form.autoReply))
-      out.push(`form:${node.id}:${form.to ?? ''}:${form.webhook ?? ''}:${JSON.stringify(form.autoReply ?? null)}`)
+    if (form && typeof form === 'object' && (form.to || form.webhook || form.autoReply))
+      out.push(`form:${id}:${form.to ?? ''}:${form.webhook ?? ''}:${JSON.stringify(form.autoReply ?? null)}`)
     // A component's copy keeps only its own words, links and images; anything else in its overrides
     // (a type, custom code, a form) would turn an element of the component into something the
     // checks above never see by its id.
     const overrides = node.overrides
-    if (overrides && typeof overrides === 'object' && typeof node.id === 'string')
+    if (overrides && typeof overrides === 'object')
       for (const [child, own] of Object.entries(overrides as Record<string, unknown>)) {
         const extra =
           own && typeof own === 'object'
@@ -218,13 +233,19 @@ function embedsOf(value: unknown, out: string[] = []): string[] {
             : []
         if (extra.length)
           out.push(
-            `override:${node.id}:${child}:${JSON.stringify(Object.fromEntries(extra.map((k) => [k, (own as Record<string, unknown>)[k]])))}`,
+            `override:${id}:${child}:${JSON.stringify(Object.fromEntries(extra.map((k) => [k, (own as Record<string, unknown>)[k]])))}`,
           )
       }
     for (const v of Object.values(node)) if (v && typeof v === 'object') embedsOf(v, out)
   }
   return out
 }
+
+const sameEmbeds = (before: unknown, after: unknown) =>
+  JSON.stringify(embedsOf(before).sort()) === JSON.stringify(embedsOf(after).sort())
+/** Said to a token and to the AI: this is changed by a person, in the panel. */
+const embedByHand = () =>
+  t('Il codice personalizzato e i destinatari dei moduli si cambiano a mano dal pannello, non con un token né con l’AI')
 
 /** What a form shows to visitors: the rest (who receives it, the webhook, the automatic reply) is the site's own. */
 const PUBLIC_FORM_KEYS = ['name', 'success', 'newsletter']
@@ -244,6 +265,15 @@ function withoutFormSettings(value: unknown): unknown {
         : withoutFormSettings(v)
   }
   return out
+}
+
+/**
+ * A cell of a spreadsheet (CSV). A value starting with =, +, - or @ would run as a formula, and so
+ * would one after a separator: programs that expect `;` split a cell written for `,`.
+ */
+const csvCell = (v: string) => {
+  const safe = v.replace(/^(?=[=+\-@\t\r\n])/, "'").replace(/([;,\t\r\n])(?=[=@]|[+-]\S)/g, "$1'")
+  return /[",;\t\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe
 }
 
 class ApiError extends HTTPException {
@@ -272,9 +302,11 @@ const readSchedule = <S extends { failed: { error: string | null } | null }>(sch
 
 /** Longer than any real password: hashing a huge one would only cost the server time. */
 const MAX_PASSWORD = 1000
-const credentials = z.object({ email: z.email(), password: z.string().min(1).max(MAX_PASSWORD) })
+/** No address is longer (RFC 5321). It ends up in the activity log and in the limits on sign-ins. */
+const emailField = z.email().max(254)
+const credentials = z.object({ email: emailField, password: z.string().min(1).max(MAX_PASSWORD) })
 const setupBody = z.object({
-  email: z.email(),
+  email: emailField,
   name: z.string().trim().min(1),
   password: z.string().min(10).max(MAX_PASSWORD),
   /** From the link `materialize start` prints, when it set one. */
@@ -405,6 +437,23 @@ export interface ServerContext {
 
 /** Request bodies, at most: anyone may send one, and it is read into memory. */
 const BODY_MAX = 2 * 1024 * 1024
+/**
+ * An element of a page as the shared sections and the components store it: the rest of its
+ * properties is checked when it is drawn, but its id and its type are what the checks go by.
+ */
+const pageElement: z.ZodType<Record<string, unknown>> = z.lazy(() =>
+  z.looseObject({
+    id: z.string().min(1).max(200),
+    type: z.enum(['frame', 'text', 'image', 'button', 'video', 'embed', 'scene', 'icon', 'input']),
+    children: z.array(pageElement).optional(),
+  }),
+)
+const pageComponent = z.looseObject({
+  id: z.string().min(1).max(100),
+  name: z.string(),
+  variants: z.array(z.looseObject({ id: z.string().min(1).max(100), name: z.string(), node: pageElement })),
+})
+
 /** For the panel and its tokens: a page built on the canvas, with its components, can weigh a few MB. */
 const SIGNED_IN_BODY_MAX = 10 * 1024 * 1024
 /** A WordPress export file (WXR): only text, but a large blog's can be big. */
@@ -603,18 +652,13 @@ export function createApp(base: ServerContext) {
   const app = new Hono<Env>()
 
   /**
-   * Custom code and where form messages go: an administrator, from the panel. Not with a personal
-   * token, whoever owns it: a leaked token, or an AI client steered by what it reads, would otherwise
-   * put scripts on the site or send the forms elsewhere.
+   * Custom code and where form messages go: an administrator, by hand, from the panel. Not with a
+   * personal token nor through the assistant, whoever owns it: a leaked token, or an AI steered by
+   * what it reads, would otherwise put scripts on the site or send the forms elsewhere.
    */
   const guardEmbeds = (c: Context<Env>, before: unknown, after: unknown) => {
-    if (JSON.stringify(embedsOf(before).sort()) === JSON.stringify(embedsOf(after).sort())) return
-    if (c.get('viaToken'))
-      throw new ApiError(
-        403,
-        'embed_admin_only',
-        t('Il codice personalizzato e i destinatari dei moduli si cambiano dal pannello, non con un token'),
-      )
+    if (sameEmbeds(before, after)) return
+    if (c.get('viaToken')) throw new ApiError(403, 'embed_admin_only', embedByHand())
     if (c.get('user').role !== 'admin')
       throw new ApiError(
         403,
@@ -631,6 +675,25 @@ export function createApp(base: ServerContext) {
   const guardDesign = async (user: User, before: unknown, after: unknown) => {
     const pages = (v: unknown) => (Array.isArray(v) ? (v as PageNode[]) : [])
     if (!sameDesign(pages(before), pages(after)) && (await contentOnly(user))) throw designLocked()
+  }
+
+  /** The same for a new page: empty, or a copy of one of the site (Duplica), not a layout of its own. */
+  const guardNewDesign = async (user: User, def: Collection, lang: string, data: Record<string, unknown>) => {
+    const designed = Object.entries(def.fields).filter(
+      ([name, f]) => f.kind === 'page' && Array.isArray(data[name]) && (data[name] as unknown[]).length,
+    )
+    if (!designed.length || !(await contentOnly(user))) return
+    const same = (doc: StoredDocument) =>
+      designed.every(([name]) =>
+        [doc.data[name], doc.publishedData?.[name]].some(
+          (page) => Array.isArray(page) && sameDesign(page as PageNode[], data[name] as PageNode[]),
+        ),
+      )
+    for (let offset = 0; ; offset += 50) {
+      const { items } = await content.list(def.name, { locale: lang, limit: 50, offset })
+      if (!items.length) throw designLocked()
+      if ((await content.getMany(items.map((i) => i.id))).some(same)) return
+    }
   }
 
   const collection = (name: string): Collection => {
@@ -662,14 +725,16 @@ export function createApp(base: ServerContext) {
         .map((a) => a.trim())
         .filter(Boolean)
       const forwarded = chain[Math.max(0, chain.length - hops)] || c.req.header('x-real-ip')
-      if (forwarded) return forwarded
+      if (forwarded) return plainAddress(forwarded)
     }
     try {
-      return getConnInfo(c).remote.address ?? 'local'
+      return plainAddress(getConnInfo(c).remote.address ?? 'local')
     } catch {
       return 'local'
     }
   }
+  /** Who the limits count: the address, or the whole network of an IPv6 one. */
+  const visitor = (c: Context) => networkOf(clientIp(c))
 
   /**
    * Notes what happened in the activity log (Impostazioni → Sicurezza). `who` defaults to the
@@ -740,9 +805,10 @@ export function createApp(base: ServerContext) {
       return next()
     }
     const token = getCookie(c, SESSION_COOKIE)
-    const user = token ? await auth.userForSession(token, SESSION_IDLE) : null
+    const user = token ? await auth.userForSession(token) : null
     if (!user) throw new ApiError(401, 'unauthenticated', 'Sign in to continue')
     c.set('user', user)
+    if (c.req.header(AI_HEADER)) c.set('viaToken', true)
     useProfileLang(user.locale)
     // When the site requires two-step verification, someone without it can only set it up.
     if (!secondStep(user) && !c.req.path.startsWith('/api/auth/') && (await twoFactorRequired()))
@@ -880,12 +946,7 @@ export function createApp(base: ServerContext) {
   // MCP (Streamable HTTP, stateless): AI clients connect with a personal access token and act as
   // its owner through the same API, checks included.
   app.all('/mcp', requireUser, async (c) => {
-    const auth: Record<string, string> = {}
-    const authorization = c.req.header('authorization')
-    const cookie = c.req.header('cookie')
-    if (authorization) auth.authorization = authorization
-    else if (cookie) auth.cookie = cookie
-    const server = createMcpServer(apiCaller(app.fetch, auth), VERSION)
+    const server = createMcpServer(apiCaller(app.fetch, credentialsOf(c)), VERSION)
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
@@ -1049,34 +1110,48 @@ export function createApp(base: ServerContext) {
   const checkLocks = async (...keys: string[]) => {
     for (const key of keys) {
       const until = await auth.lockedUntil(key)
-      if (until) {
-        const minutes = Math.max(1, Math.ceil((until.getTime() - Date.now()) / 60_000))
-        throw new ApiError(
-          429,
-          'too_many_attempts',
-          t.n(minutes, 'Troppi tentativi: riprova tra un minuto', 'Troppi tentativi: riprova tra {n} minuti'),
-        )
-      }
+      if (until) throw paused(until)
+    }
+  }
+  const paused = (until: Date) => {
+    const minutes = Math.max(1, Math.ceil((until.getTime() - Date.now()) / 60_000))
+    return new ApiError(
+      429,
+      'too_many_attempts',
+      t.n(minutes, 'Troppi tentativi: riprova tra un minuto', 'Troppi tentativi: riprova tra {n} minuti'),
+    )
+  }
+
+  /**
+   * An attempt at a password or a code, counted before it is checked: a hundred sent together are a
+   * hundred attempts. `good` takes it back, and forgets the failures of the keys it names.
+   */
+  const attempt = async (limits: Record<string, number>) => {
+    const { lockedUntil, taken } = await auth.takeAttempt(
+      Object.entries(limits).map(([key, threshold]) => ({ key, threshold })),
+    )
+    if (lockedUntil) throw paused(lockedUntil)
+    return {
+      failures: (key: string) => taken.find((a) => a.key === key)?.failures ?? 0,
+      good: (...forget: string[]) => auth.settleAttempt(taken, forget),
     }
   }
 
-  /** A failed sign-in: counted for the email and the address; the owner hears when their account pauses. */
-  const signInFailed = async (email: string, ip: string, hasAccount: boolean, locale?: string | null) => {
-    const byEmail = await auth.recordFailure(`email:${email}`, EMAIL_THRESHOLD)
-    await auth.recordFailure(`ip:${ip}`, IP_THRESHOLD)
-    if (hasAccount && byEmail.failures === EMAIL_THRESHOLD)
-      await withLang(langFor(locale), () =>
-        mailNotice(email, t('Tentativi di accesso non riusciti'), [
-          t(
-            'Qualcuno ha provato {n} volte di fila a entrare nel pannello del sito con il tuo indirizzo, senza la password giusta. Per sicurezza gli accessi con il tuo indirizzo sono in pausa per qualche minuto.',
-            { n: EMAIL_THRESHOLD },
-          ),
-          t(
-            'Se eri tu, aspetta e riprova. Se non eri tu, la tua password è ancora al sicuro: per più protezione attiva la verifica in due passaggi dal tuo profilo.',
-          ),
-        ]),
-      )
-  }
+  /** The owner hears when someone keeps failing with their email. After the answer: how long it takes tells nothing. */
+  const warnOwner = (email: string, locale?: string | null) =>
+    void withLang(langFor(locale), () =>
+      mailNotice(email, t('Tentativi di accesso non riusciti'), [
+        t(
+          'Qualcuno ha provato {n} volte di fila a entrare nel pannello del sito con il tuo indirizzo, senza la password giusta. Per sicurezza, da dove sono partiti i tentativi ora bisogna aspettare prima di riprovare.',
+          { n: EMAIL_THRESHOLD },
+        ),
+        t(
+          'Se eri tu, aspetta e riprova. Se non eri tu, la tua password è ancora al sicuro: per più protezione attiva la verifica in due passaggi dal tuo profilo.',
+        ),
+      ]),
+    ).catch((error) => console.error('Materialize: email not sent', error))
+  // While someone is paused, one line a minute in the activity log is enough.
+  const noteBlocked = createLimiter(1, 60_000)
 
   /** Passwords accepted, codes still due: by ticket, in memory for a few minutes. */
   const challenges = new Map<string, { userId: string; until: number }>()
@@ -1103,22 +1178,25 @@ export function createApp(base: ServerContext) {
   app.post('/api/auth/login', async (c) => {
     const input = await body(c, credentials)
     const email = input.email.trim().toLowerCase()
-    const ip = clientIp(c)
-    try {
-      await checkLocks(`email:${email}`, `ip:${ip}`)
-    } catch (error) {
-      await record(c, 'login.blocked', email, null, null)
+    const from = visitor(c)
+    const here = `email-from:${from} ${email}`
+    const tries = await attempt({
+      [here]: EMAIL_THRESHOLD,
+      [`email:${email}`]: ACCOUNT_THRESHOLD,
+      [`ip:${from}`]: IP_THRESHOLD,
+    }).catch(async (error) => {
+      if (noteBlocked(from)) await record(c, 'login.blocked', email, null, null)
       throw error
-    }
+    })
     const found = await auth.findForLogin(email)
     // A password is checked even for an unknown email: the answer takes as long either way.
     const ok = await verifyPassword(input.password, found?.passwordHash ?? (await dummyHash))
     if (!found || !ok) {
-      await signInFailed(email, ip, !!found, found?.locale)
+      if (found && tries.failures(`email:${email}`) === EMAIL_THRESHOLD) warnOwner(email, found.locale)
       await record(c, 'login.failed', email, { known: !!found }, found ? { id: found.id, name: found.name } : null)
       throw new ApiError(401, 'invalid_credentials', 'Email or password is not correct')
     }
-    await auth.clearFailures(`email:${email}`)
+    await tries.good(here, `email:${email}`)
     const { passwordHash: _, ...user } = found
     return signIn(c, user)
   })
@@ -1132,12 +1210,9 @@ export function createApp(base: ServerContext) {
    * per address are limited, so nobody can flood an inbox.
    */
   app.post('/api/auth/forgot', async (c) => {
-    const input = await body(c, z.object({ email: z.email() }))
+    const input = await body(c, z.object({ email: emailField }))
     const email = input.email.trim().toLowerCase()
-    const ip = clientIp(c)
-    await checkLocks(`forgot:${email}`, `forgot-ip:${ip}`)
-    await auth.recordFailure(`forgot:${email}`, FORGOT_THRESHOLD)
-    await auth.recordFailure(`forgot-ip:${ip}`, FORGOT_IP_THRESHOLD)
+    await attempt({ [`forgot:${email}`]: FORGOT_THRESHOLD, [`forgot-ip:${visitor(c)}`]: FORGOT_IP_THRESHOLD })
     const mail = isConfigured(await settings.get<MailSettings>('mail'))
     const origin = strangerOrigin(c)
     if (mail && !origin)
@@ -1187,25 +1262,21 @@ export function createApp(base: ServerContext) {
       throw new ApiError(401, 'challenge_expired', 'Sign in again')
     }
     const key = `2fa:${pending.userId}`
-    await checkLocks(key, `ip:${clientIp(c)}`)
+    const tries = await attempt({ [key]: EMAIL_THRESHOLD, [`ip:${visitor(c)}`]: IP_THRESHOLD })
     const state = await auth.twoFactorOf(pending.userId)
     let ok = false
     if (state?.secret) {
       const step = verifyCode(state.secret, input.code, state.lastStep)
-      if (step !== null) {
-        await auth.useStep(pending.userId, step)
-        ok = true
-      } else if (input.code.replace(/\s/g, '').length > 6) ok = await auth.useRecoveryCode(pending.userId, input.code)
+      if (step !== null) ok = await auth.useStep(pending.userId, step)
+      else if (input.code.replace(/\s/g, '').length > 6) ok = await auth.useRecoveryCode(pending.userId, input.code)
     }
     if (!ok) {
       const who = await auth.getUser(pending.userId)
       await record(c, 'login.code_failed', who?.email ?? '', null, who)
-      await auth.recordFailure(key, EMAIL_THRESHOLD)
-      await auth.recordFailure(`ip:${clientIp(c)}`, IP_THRESHOLD)
       throw new ApiError(401, 'invalid_code', 'The code is not correct')
     }
     challenges.delete(input.ticket)
-    await auth.clearFailures(key)
+    await tries.good(key)
     const user = await auth.getUser(pending.userId)
     if (!user) throw new ApiError(401, 'unauthenticated', 'Sign in to continue')
     await startSession(c, user.id)
@@ -1235,11 +1306,18 @@ export function createApp(base: ServerContext) {
   // ---------- account security: two-step verification and devices ----------
 
   const checkPassword = async (userId: string, password: string, path = 'password') => {
+    // Someone at a computer left open can try too: the same few attempts as at the door.
+    const key = `password:${userId}`
+    const tries = await attempt({ [key]: EMAIL_THRESHOLD })
     const hash = await auth.getPasswordHash(userId)
     if (!hash || !(await verifyPassword(password, hash)))
       throw new ApiError(422, 'wrong_password', 'The password is not correct', [
-        { path, message: t('La password non è corretta') },
+        {
+          path,
+          message: path === 'current' ? t('La password attuale non è corretta') : t('La password non è corretta'),
+        },
       ])
+    await tries.good(key)
   }
 
   app.get('/api/auth/security', requireUser, requireSession, async (c) => {
@@ -1260,10 +1338,15 @@ export function createApp(base: ServerContext) {
     })
   })
 
-  /** Step one: a new secret to scan; it is used only once a code confirms it. */
+  /**
+   * Step one: a new secret to scan; it is used only once a code confirms it. The password again: at a
+   * computer left open, someone could otherwise lock its owner out with a phone of their own.
+   */
   app.post('/api/auth/2fa/setup', requireUser, requireSession, async (c) => {
+    const input = await body(c, z.object({ password: z.string().min(1).max(MAX_PASSWORD) }))
     const user = c.get('user')
     if (user.twoFactor) throw new ApiError(409, 'two_factor_on', 'Two-step verification is already on')
+    await checkPassword(user.id, input.password)
     const secret = newSecret()
     await auth.setPendingSecret(user.id, secret)
     return c.json({ secret, uri: otpauthUri(secret, user.email, ctx.config().site.name) })
@@ -1287,7 +1370,7 @@ export function createApp(base: ServerContext) {
   })
 
   app.post('/api/auth/2fa/disable', requireUser, requireSession, async (c) => {
-    const input = await body(c, z.object({ password: z.string().min(1) }))
+    const input = await body(c, z.object({ password: z.string().min(1).max(MAX_PASSWORD) }))
     if (!c.get('user').passkeys && (await twoFactorRequired()))
       throw new ApiError(409, 'two_factor_required', 'This site requires two-step verification')
     await checkPassword(c.get('user').id, input.password)
@@ -1297,7 +1380,7 @@ export function createApp(base: ServerContext) {
   })
 
   app.post('/api/auth/2fa/recovery', requireUser, requireSession, async (c) => {
-    const input = await body(c, z.object({ password: z.string().min(1) }))
+    const input = await body(c, z.object({ password: z.string().min(1).max(MAX_PASSWORD) }))
     await checkPassword(c.get('user').id, input.password)
     if (!c.get('user').twoFactor) throw new ApiError(409, 'two_factor_off', 'Two-step verification is off')
     const codes = recoveryCodes()
@@ -1339,7 +1422,7 @@ export function createApp(base: ServerContext) {
 
   /** Step one of a new passkey: the password again, as for every change to how someone signs in. */
   app.post('/api/auth/passkeys/options', requireUser, requireSession, async (c) => {
-    const input = await body(c, z.object({ password: z.string().min(1) }))
+    const input = await body(c, z.object({ password: z.string().min(1).max(MAX_PASSWORD) }))
     const user = c.get('user')
     const site = needPasskeySite(c)
     await checkPassword(user.id, input.password)
@@ -1372,10 +1455,12 @@ export function createApp(base: ServerContext) {
   })
 
   app.delete('/api/auth/passkeys/:id', requireUser, requireSession, async (c) => {
+    const input = await body(c, z.object({ password: z.string().min(1).max(MAX_PASSWORD) }))
     const user = c.get('user')
     // The last way past the password, where the site requires one: it is replaced first, then removed.
     if (!user.twoFactor && user.passkeys <= 1 && (await twoFactorRequired()))
       throw new ApiError(409, 'two_factor_required', 'This site requires two-step verification')
+    await checkPassword(user.id, input.password)
     const passkey = (await auth.listPasskeys(user.id)).find((p) => p.id === c.req.param('id'))
     if (!passkey || !(await auth.removePasskey(user.id, passkey.id)))
       throw new ApiError(404, 'not_found', 'This passkey does not exist')
@@ -1389,9 +1474,9 @@ export function createApp(base: ServerContext) {
 
   app.post('/api/auth/passkey/options', async (c) => {
     const site = needPasskeySite(c)
-    if (!allowPasskeyOptions(clientIp(c)))
+    if (!allowPasskeyOptions(visitor(c)))
       throw new ApiError(429, 'too_many_attempts', t('Troppi tentativi: riprova tra un minuto'))
-    await checkLocks(`ip:${clientIp(c)}`)
+    await checkLocks(`ip:${visitor(c)}`)
     return c.json(await passkeys.authentication(site))
   })
 
@@ -1401,17 +1486,16 @@ export function createApp(base: ServerContext) {
       z.object({ ticket: z.string().min(1).max(100), response: z.record(z.string(), z.unknown()) }),
     )
     const site = needPasskeySite(c)
-    const ip = clientIp(c)
-    await checkLocks(`ip:${ip}`)
+    const tries = await attempt({ [`ip:${visitor(c)}`]: IP_THRESHOLD })
     const credentialId = typeof input.response.id === 'string' ? input.response.id : ''
     const passkey = credentialId ? await auth.passkeyByCredential(credentialId) : null
     const counter = passkey ? await passkeys.authenticate(site, input.ticket, input.response as never, passkey) : null
     const user = passkey && counter !== null ? await auth.getUser(passkey.userId) : null
     if (!passkey || counter === null || !user) {
-      await auth.recordFailure(`ip:${ip}`, IP_THRESHOLD)
       await record(c, 'login.passkey_failed', passkey?.name ?? '', null, null)
       throw new ApiError(401, 'invalid_passkey', 'This passkey was not accepted')
     }
+    await tries.good()
     await auth.usePasskey(passkey.id, counter)
     await startSession(c, user.id)
     await record(c, 'login.ok', user.email, { passkey: true }, user)
@@ -1624,7 +1708,7 @@ export function createApp(base: ServerContext) {
     const day = new Date(Date.now() - 24 * 60 * 60_000)
     const failed =
       (await activityLog.countSince('login.failed', day)) + (await activityLog.countSince('login.code_failed', day))
-    const locked = await activityLog.lockedKeys()
+    const locked = (await activityLog.lockedKeys()).filter((k) => /^(ip|2fa|email|email-from):/.test(k))
     checks.push({
       id: 'failed',
       // Some failures are people mistyping; many, or a paused account, are someone trying.
@@ -1640,7 +1724,7 @@ export function createApp(base: ServerContext) {
                   ? t('indirizzo {ip}', { ip: k.slice(3) })
                   : k.startsWith('2fa:')
                     ? t('un codice di verifica')
-                    : k.replace(/^email:/, ''),
+                    : k.replace(/^email-from:\S+ |^email:/, ''),
               )
               .join(', '),
           })
@@ -1851,10 +1935,35 @@ export function createApp(base: ServerContext) {
   app.get('/api/backups', requireUser, requireSession, requireAdmin, async (c) => c.json(await backupState()))
 
   /**
+   * A copy of the site holds everything: people's passwords (hashed), the messages, the keys of the
+   * services. So the password is asked again, and what comes back opens one download, soon.
+   */
+  const downloads = new Map<string, { userId: string; until: number }>()
+  app.post('/api/backups/ticket', requireUser, requireSession, requireAdmin, async (c) => {
+    const input = await body(c, z.object({ password: z.string().min(1).max(MAX_PASSWORD) }))
+    await checkPassword(c.get('user').id, input.password)
+    const now = Date.now()
+    for (const [k, v] of downloads) if (v.until < now) downloads.delete(k)
+    const ticket = randomBytes(24).toString('base64url')
+    downloads.set(ticket, { userId: c.get('user').id, until: now + 2 * 60_000 })
+    return c.json({ ticket })
+  })
+  const requireTicket: MiddlewareHandler<Env> = async (c, next) => {
+    // Only asking whether it is there: nothing is prepared, and the ticket stays good.
+    if (c.req.method === 'HEAD') return c.body(null, 200)
+    const ticket = c.req.query('ticket') ?? ''
+    const held = downloads.get(ticket)
+    if (!held || held.userId !== c.get('user').id || held.until < Date.now())
+      throw new ApiError(403, 'password_required', t('Conferma la password per scaricare questo file'))
+    downloads.delete(ticket)
+    await next()
+  }
+
+  /**
    * Everything in one .tar.gz: a fresh copy of the database, the original media and the fonts,
    * written as it is downloaded. Works with a hosted database too, for the media.
    */
-  app.get('/api/backups/archive', requireUser, requireSession, requireAdmin, async (c) => {
+  app.get('/api/backups/archive', requireUser, requireSession, requireAdmin, requireTicket, async (c) => {
     const work = await mkdtemp(join(tmpdir(), 'materialize-archive-'))
     const entries: ArchiveEntry[] = []
     if (backups.available()) {
@@ -2015,7 +2124,7 @@ export function createApp(base: ServerContext) {
     return c.json({ backup: made }, 201)
   })
 
-  app.get('/api/backups/:name', requireUser, requireSession, requireAdmin, async (c) => {
+  app.get('/api/backups/:name', requireUser, requireSession, requireAdmin, requireTicket, async (c) => {
     const path = await backups.path(c.req.param('name'))
     if (!path) throw new ApiError(404, 'not_found', 'There is no such backup')
     await record(c, 'backup.downloaded', c.req.param('name'))
@@ -2147,14 +2256,9 @@ export function createApp(base: ServerContext) {
 
   // Changing one's own email needs the password: a session left open is not enough.
   app.post('/api/auth/email', requireUser, requireSession, async (c) => {
-    const input = await body(c, z.object({ email: z.email(), password: z.string().min(1) }))
+    const input = await body(c, z.object({ email: emailField, password: z.string().min(1).max(MAX_PASSWORD) }))
     const user = c.get('user')
-    const hash = await auth.getPasswordHash(user.id)
-    if (!hash || !(await verifyPassword(input.password, hash))) {
-      throw new ApiError(422, 'wrong_password', 'The password is not correct', [
-        { path: 'password', message: t('La password non è corretta') },
-      ])
-    }
+    await checkPassword(user.id, input.password)
     try {
       const updated = await auth.updateUser(user.id, { email: input.email })
       if (updated && updated.email !== user.email) {
@@ -2174,16 +2278,13 @@ export function createApp(base: ServerContext) {
       z.object({ current: z.string().min(1).max(MAX_PASSWORD), next: z.string().min(10).max(MAX_PASSWORD) }),
     )
     const user = c.get('user')
-    const hash = await auth.getPasswordHash(user.id)
-    if (!hash || !(await verifyPassword(input.current, hash))) {
-      throw new ApiError(422, 'wrong_password', 'The current password is not correct', [
-        { path: 'current', message: t('La password attuale non è corretta') },
-      ])
-    }
-    // Other devices are signed out; this one stays in.
+    await checkPassword(user.id, input.current, 'current')
+    // Other devices are signed out; this one stays in. The tokens go too: whoever changes a password
+    // because someone else knew it must not leave that person a way in.
     await auth.setPassword(user.id, await hashPassword(input.next), getCookie(c, SESSION_COOKIE))
-    await record(c, 'user.password', user.email)
-    return c.json({ ok: true })
+    const tokensRevoked = await auth.revokeAllTokens(user.id)
+    await record(c, 'user.password', user.email, tokensRevoked ? { tokensRevoked } : null)
+    return c.json({ ok: true, tokensRevoked })
   })
 
   // ---------- people (admins only) ----------
@@ -2201,7 +2302,7 @@ export function createApp(base: ServerContext) {
   app.post('/api/users/invites', requireUser, requireSession, requireAdmin, async (c) => {
     const input = await body(
       c,
-      z.object({ email: z.email(), name: z.string().trim().max(80).optional(), role: roleSchema }),
+      z.object({ email: emailField, name: z.string().trim().max(80).optional(), role: roleSchema }),
     )
     try {
       const { token, invite } = await auth.createInvite({
@@ -2242,7 +2343,7 @@ export function createApp(base: ServerContext) {
       z.object({
         role: roleSchema.optional(),
         name: z.string().trim().min(1).max(80).optional(),
-        email: z.email().optional(),
+        email: emailField.optional(),
       }),
     )
     if (target.role === 'admin' && input.role === 'editor' && (await auth.countAdmins()) === 1) {
@@ -2337,7 +2438,12 @@ export function createApp(base: ServerContext) {
       c,
       z.object({ name: z.string().trim().min(1).max(80).optional(), password: z.string().min(10).max(MAX_PASSWORD) }),
     )
+    if (invite.kind === 'invite' && (await auth.emailTaken(invite.email)))
+      throw new ApiError(409, 'email_taken', 'This email already has an account')
     const passwordHash = await hashPassword(input.password)
+    // Used up before it does anything: opened twice at the same moment, it works once.
+    if (!(await auth.consumeInvite(token)))
+      throw new ApiError(404, 'invalid_link', 'This link is not valid or has expired')
     let user: User | null
     if (invite.kind === 'reset' && invite.userId) {
       // Signed out everywhere (setPassword) and its tokens revoked: a reset is how an account
@@ -2346,8 +2452,6 @@ export function createApp(base: ServerContext) {
       await auth.revokeAllTokens(invite.userId)
       user = await auth.getUser(invite.userId)
     } else {
-      if (await auth.emailTaken(invite.email))
-        throw new ApiError(409, 'email_taken', 'This email already has an account')
       user = await auth.createUser({
         email: invite.email,
         name: input.name || invite.name || invite.email.split('@')[0] || invite.email,
@@ -2355,7 +2459,6 @@ export function createApp(base: ServerContext) {
         passwordHash,
       })
     }
-    await auth.consumeInvite(token)
     if (!user) throw new ApiError(404, 'not_found', 'This person does not exist')
     await record(c, invite.kind === 'reset' ? 'user.password_reset' : 'user.joined', user.email, null, user)
     // A new password is not a way around the second step.
@@ -2436,7 +2539,7 @@ export function createApp(base: ServerContext) {
   app.put('/api/globals', requireUser, async (c) => {
     const input = await body(
       c,
-      z.object({ globals: z.record(z.string(), z.record(z.string(), z.unknown())), locale: z.string().optional() }),
+      z.object({ globals: z.record(z.string().max(100), pageElement), locale: z.string().optional() }),
     )
     await languagesLoaded
     const lang = input.locale ? locale(input.locale) : ctx.config().locales.default
@@ -3138,12 +3241,9 @@ ${listed.join('\n')}
 
     const before = input.nodes as unknown as PageNode[]
     const page = { nodes: before }
-    const auth: Record<string, string> = {}
-    const authorization = c.req.header('authorization')
-    const cookie = c.req.header('cookie')
-    if (authorization) auth.authorization = authorization
-    else if (cookie) auth.cookie = cookie
-    const tools = assistantTools(apiCaller(app.fetch, auth), page, ctx.config().site.name)
+    const tools = assistantTools(apiCaller(app.fetch, credentialsOf(c)), page, ctx.config().site.name, (nodes) => {
+      if (!sameEmbeds(before, nodes)) throw new ToolError(embedByHand())
+    })
     const limited = await contentOnly(user)
     // The instructions stay the same for the whole conversation: the model's earlier reasoning is
     // tied to them (a change is refused) and they are read from the prompt cache. What changes
@@ -3268,17 +3368,11 @@ When done, say in one or two short sentences what you changed. Reply in the pers
     current.at = now
     briefRuns.set(key, current)
 
-    const auth: Record<string, string> = {}
-    const authorization = c.req.header('authorization')
-    const cookie = c.req.header('cookie')
-    if (authorization) auth.authorization = authorization
-    else if (cookie) auth.cookie = cookie
-
     return streamSSE(c, async (stream) => {
       const send = (data: unknown) => stream.writeSSE({ data: JSON.stringify(data) })
       const stop = new AbortController()
       stream.onAbort(() => stop.abort())
-      const { tools, result } = briefTools(apiCaller(app.fetch, auth), {
+      const { tools, result } = briefTools(apiCaller(app.fetch, credentialsOf(c)), {
         askVoice: current.askVoice,
         result: current.result,
         onCreated: (doc) => void send({ type: 'created', doc }),
@@ -3402,8 +3496,21 @@ When done, say in one or two short sentences what you changed. Reply in the pers
     const collect = (nodes: PageNode[]) =>
       walk(expandComponents(expandGlobals(nodes, globals), components), (n) => {
         const def = formDefinition(n)
-        if (def && !forms.has(def.id)) forms.set(def.id, def)
+        if (!def) return
+        const known = forms.get(def.id)
+        // The same form on two pages: where its messages go was chosen by an administrator, so the
+        // one that says it wins. A copy without it, on any page, can't take its place.
+        const chosen = (f: FormDefinition) => !!(f.to || f.webhook || f.autoReply)
+        if (!known || (!chosen(known) && chosen(def))) forms.set(def.id, def)
       })
+    // A page that can't be read keeps its own forms out, not everyone's.
+    const collectSafely = (nodes: PageNode[], where: string) => {
+      try {
+        collect(nodes)
+      } catch (error) {
+        console.error(`Materialize: the forms of ${where} could not be read`, error)
+      }
+    }
     for (const def of ctx.config().collections) {
       const pageFields = Object.entries(def.fields)
         .filter(([, f]) => f.kind === 'page')
@@ -3412,11 +3519,11 @@ When done, say in one or two short sentences what you changed. Reply in the pers
       for (const doc of await content.published(def.name)) {
         for (const name of pageFields) {
           const nodes = doc.publishedData?.[name]
-          if (Array.isArray(nodes)) collect(nodes as PageNode[])
+          if (Array.isArray(nodes)) collectSafely(nodes as PageNode[], `“${doc.title}”`)
         }
       }
     }
-    collect(Object.values(globals))
+    collectSafely(Object.values(globals), 'the shared sections')
     formCache = { at: Date.now(), forms }
     return forms
   }
@@ -3441,13 +3548,18 @@ When done, say in one or two short sentences what you changed. Reply in the pers
     }),
     async (c) => {
       const form = c.req.param('form').slice(0, 80)
-      const ip = clientIp(c)
+      const ip = visitor(c)
       const tooMany = () => new ApiError(429, 'too_many_attempts', 'Troppi messaggi: riprova tra un minuto')
       if (!allowFormIp(ip) || !allowFormIpHour(ip) || !allowForm(`${ip}:${form}`)) throw tooMany()
       const type = c.req.header('content-type') ?? ''
       const isJson = type.includes('application/json')
       const wantsJson = isJson || (c.req.header('accept') ?? '').includes('application/json')
-      const raw = (isJson ? await c.req.json().catch(() => ({})) : await c.req.parseBody()) as Record<string, unknown>
+      const parsed: unknown = isJson ? await c.req.json().catch(() => ({})) : await c.req.parseBody()
+      // Anything but an object (null, a list) is an empty message.
+      const raw = (parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}) as Record<
+        string,
+        unknown
+      >
       const page =
         typeof raw._page === 'string' ? raw._page.slice(0, 300) : (c.req.header('referer') ?? '').slice(0, 300)
       const back = (c.req.header('referer') ?? '/').split('#')[0]
@@ -3541,6 +3653,8 @@ When done, say in one or two short sentences what you changed. Reply in the pers
   // A few comments a minute from one address: enough for people, not for spam.
   const allowComment = createLimiter(3, 60_000)
   const allowCommentHour = createLimiter(20, 60 * 60_000)
+  /** Longer than any page's address: what follows is not read. */
+  const PATH_MAX = 1000
   const discussionSettings = async (): Promise<
     Required<Omit<DiscussionSettings, 'collections'>> & DiscussionSettings
   > => ({
@@ -3579,14 +3693,14 @@ When done, say in one or two short sentences what you changed. Reply in the pers
 
   /** What a page shows: its approved comments. Never cached: one approved a minute ago shows now. */
   app.get('/api/discussion', async (c) => {
-    const found = await discussedAt(normalizePath(c.req.query('path') ?? '/'))
+    const found = await discussedAt((c.req.query('path') ?? '/').slice(0, PATH_MAX))
     c.header('cache-control', 'no-store')
     const comments = found ? await discussion.approved(found.doc.id, found.doc.locale) : []
     return c.json({ comments: comments.map(publicComment) })
   })
 
   app.post('/api/discussion', async (c) => {
-    const ip = clientIp(c)
+    const ip = visitor(c)
     if (!allowComment(ip) || !allowCommentHour(ip))
       throw new ApiError(429, 'too_many_attempts', 'Troppi commenti: riprova tra un minuto')
     const isJson = (c.req.header('content-type') ?? '').includes('application/json')
@@ -3602,7 +3716,8 @@ When done, say in one or two short sentences what you changed. Reply in the pers
     // A field people never see: bots fill it in, and get the same answer as everyone.
     if (field('_gotcha')) return wantsJson ? c.json({ ok: true }, 201) : c.redirect(`${back}#commento-inviato`, 303)
 
-    const path = normalizePath(field('path') || new URL(back ?? '/', 'http://x').pathname)
+    const referer = URL.canParse(back ?? '/', 'http://x') ? new URL(back ?? '/', 'http://x').pathname : '/'
+    const path = normalizePath((field('path') || referer).slice(0, PATH_MAX))
     const found = await discussedAt(path)
     if (!found) throw new ApiError(404, 'not_found', 'This page does not take comments')
     const name = field('name').replace(/\s+/g, ' ')
@@ -3726,8 +3841,8 @@ When done, say in one or two short sentences what you changed. Reply in the pers
   })
 
   app.get('/api/submissions', requireUser, async (c) => {
-    const limit = Math.min(Number(c.req.query('limit') ?? 50), 200)
-    const offset = Math.max(Number(c.req.query('offset') ?? 0), 0)
+    const limit = Math.min(Math.max(Number(c.req.query('limit')) || 50, 1), 200)
+    const offset = Math.max(Number(c.req.query('offset')) || 0, 0)
     const list = await submissions.list(limit, offset, filterOf(c))
     return c.json({
       ...list,
@@ -3741,11 +3856,6 @@ When done, say in one or two short sentences what you changed. Reply in the pers
   app.get('/api/submissions/export.csv', requireUser, async (c) => {
     const { items } = await submissions.list(10_000, 0, filterOf(c))
     const fields = [...new Set(items.flatMap((m) => Object.keys(m.data)))]
-    const cell = (v: string) => {
-      // A leading =, +, - or @ would run as a formula in a spreadsheet.
-      const safe = /^[=+\-@\t\r]/.test(v) ? `'${v}` : v
-      return /[",\n;]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe
-    }
     const rows = [
       [t('Data'), t('Modulo'), t('Pagina'), ...fields],
       ...items.map((m) => [
@@ -3757,7 +3867,7 @@ When done, say in one or two short sentences what you changed. Reply in the pers
     ]
     await record(c, 'message.exported', '', { count: items.length })
     // With the byte order mark, Excel reads accented letters right.
-    return new Response(`﻿${rows.map((r) => r.map(cell).join(',')).join('\r\n')}\r\n`, {
+    return new Response(`﻿${rows.map((r) => r.map(csvCell).join(',')).join('\r\n')}\r\n`, {
       headers: {
         'content-type': 'text/csv; charset=utf-8',
         'content-disposition': `attachment; filename="messaggi-${new Date().toISOString().slice(0, 10)}.csv"`,
@@ -3779,7 +3889,8 @@ When done, say in one or two short sentences what you changed. Reply in the pers
     const message = await submissions.get(c.req.param('id'))
     const file = message?.files[Number(c.req.param('n'))]
     if (!message || !file) throw new ApiError(404, 'not_found', t('File non trovato'))
-    const bytes = await readFile(join(uploadsDir, file.path)).catch(() => null)
+    const path = uploadPath(uploadsDir, file.path)
+    const bytes = path ? await readFile(path).catch(() => null) : null
     if (!bytes) throw new ApiError(404, 'not_found', t('Il file non c’è più'))
     return new Response(bytes, {
       headers: {
@@ -3792,8 +3903,10 @@ When done, say in one or two short sentences what you changed. Reply in the pers
   })
 
   app.delete('/api/submissions/:id', requireUser, requireAdmin, async (c) => {
-    await submissions.remove(c.req.param('id'))
-    await removeFiles(uploadsDir, c.req.param('id'))
+    const message = await submissions.get(c.req.param('id'))
+    if (!message) throw new ApiError(404, 'not_found', t('Il messaggio non c’è più'))
+    await submissions.remove(message.id)
+    await removeFiles(uploadsDir, message.id)
     await record(c, 'message.deleted')
     return c.body(null, 204)
   })
@@ -3954,8 +4067,13 @@ When done, say in one or two short sentences what you changed. Reply in the pers
   app.get('/api/templates', requireUser, async (c) => c.json({ templates: (await settings.get('templates')) ?? {} }))
 
   app.put('/api/templates', requireUser, async (c) => {
-    const input = await body(c, z.object({ templates: z.record(z.string(), z.string()) }))
-    await settings.set('templates', input.templates, c.get('user').id)
+    const input = await body(c, z.object({ templates: z.record(z.string().max(100), z.string().max(100)) }))
+    const before = (await settings.get('templates')) ?? {}
+    if (JSON.stringify(before) !== JSON.stringify(input.templates)) {
+      if (await contentOnly(c.get('user'))) throw designLocked()
+      await settings.set('templates', input.templates, c.get('user').id)
+      await record(c, 'settings.templates')
+    }
     sitePublished()
     return c.json({ templates: input.templates })
   })
@@ -3964,7 +4082,16 @@ When done, say in one or two short sentences what you changed. Reply in the pers
   app.get('/api/components', requireUser, async (c) => c.json({ components: (await settings.get('components')) ?? {} }))
 
   app.put('/api/components', requireUser, async (c) => {
-    const input = await body(c, z.object({ components: z.record(z.string(), z.record(z.string(), z.unknown())) }))
+    const input = await body(c, z.object({ components: z.record(z.string().max(100), pageComponent) }))
+    const inItself = componentInItself(input.components as unknown as Record<string, Component>)
+    if (inItself)
+      throw new ApiError(
+        422,
+        'component_in_itself',
+        t('Il componente “{name}” contiene una copia di se stesso: toglila per poterlo salvare', {
+          name: inItself.name,
+        }),
+      )
     const before = (await settings.get('components')) ?? {}
     guardEmbeds(c, before, input.components)
     if (JSON.stringify(before) !== JSON.stringify(input.components) && (await contentOnly(c.get('user'))))
@@ -3979,7 +4106,7 @@ When done, say in one or two short sentences what you changed. Reply in the pers
     const def = collection(c.req.param('name'))
     const { items } = await content.list(def.name, {
       locale: locale(c.req.query('locale')),
-      limit: Math.min(Number(c.req.query('limit') ?? 24), 100),
+      limit: Math.min(Number(c.req.query('limit')) || 24, 100),
     })
     const docs = await content.getMany(items.map((i) => i.id))
     const byId = new Map(docs.map((d) => [d.id, d]))
@@ -4083,6 +4210,7 @@ When done, say in one or two short sentences what you changed. Reply in the pers
     }
     const draft = draftData(def, input.data)
     guardEmbeds(c, null, draft.data)
+    await guardNewDesign(c.get('user'), def, lang, draft.data)
     const doc = await slugGuard(() =>
       content.create({ collection: def.name, locale: lang, ...draft, userId: c.get('user').id }),
     )
@@ -4502,19 +4630,28 @@ When done, say in one or two short sentences what you changed. Reply in the pers
     await settings.set('newsletter:secret', secret)
     return secret
   }
-  /** Where links in newsletters point: the site's address, or the one last used in the panel. */
-  const newsletterOrigin = async (c?: Context) => {
-    if (c) {
-      const origin = publicOrigin(c)
-      const current = await newsletterSettings()
-      if (current.origin !== origin) await settings.set('newsletter', { ...current, origin })
-      return origin
+  /**
+   * Where links in newsletters point: the site's address or, when it is not set, the one an
+   * administrator last used the panel at. Never the one in anyone else's request: whoever writes a
+   * request writes its Host too, and every subscriber would be sent there.
+   */
+  const newsletterOrigin = async (c?: Context<Env>) => {
+    const site = siteOrigin()
+    if (site) return site
+    const current = await newsletterSettings()
+    if (!c) return current.origin ?? 'http://localhost:4321'
+    const url = new URL(c.req.url)
+    if (c.get('user')?.role === 'admin' && !c.get('viaToken')) {
+      if (current.origin !== url.origin) await settings.set('newsletter', { ...current, origin: url.origin })
+      return url.origin
     }
-    const site = ctx.config().site.url
-    try {
-      if (site) return new URL(site).origin
-    } catch {}
-    return (await newsletterSettings()).origin ?? 'http://localhost:4321'
+    if (current.origin) return current.origin
+    if (isLocalHost(url.hostname)) return url.origin
+    throw new ApiError(
+      409,
+      'site_address_missing',
+      t('Manca l’indirizzo del sito (MATERIALIZE_SITE_URL o site.url): chiedi a un amministratore di impostarlo'),
+    )
   }
   const accentColor = async () => normalizeTheme(await settings.get('theme')).colors.light.accent
   const allowSignup = createLimiter(5, 60_000)
@@ -4524,7 +4661,7 @@ When done, say in one or two short sentences what you changed. Reply in the pers
     const field = def.fields.find((f) => f.kind === 'email') ?? def.fields.find((f) => /mail/i.test(f.name))
     const email = (field ? data[field.name] : '')?.trim().toLowerCase() ?? ''
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return
-    if (!allowSignup(`${clientIp(c)}:newsletter`)) return
+    if (!allowSignup(`${visitor(c)}:newsletter`)) return
     const nameField = def.fields.find((f) => f.kind !== 'email' && /^(nome|name|first.?name)$/i.test(f.name))
     const { subscriber, confirm } = await newsletter.subscribe({
       email,
@@ -4668,7 +4805,7 @@ When done, say in one or two short sentences what you changed. Reply in the pers
 
   /** Someone added by hand gets the confirmation email too: consent is theirs to give. */
   app.post('/api/subscribers', requireUser, requireAdmin, async (c) => {
-    const input = await body(c, z.object({ email: z.email(), name: z.string().trim().max(120).optional() }))
+    const input = await body(c, z.object({ email: emailField, name: z.string().trim().max(120).optional() }))
     const { subscriber, confirm } = await newsletter.subscribe({ ...input, source: 'panel', locale: null })
     let mailed = false
     if (confirm) {
@@ -4709,10 +4846,6 @@ When done, say in one or two short sentences what you changed. Reply in the pers
   })
 
   app.get('/api/subscribers/export.csv', requireUser, requireAdmin, async (c) => {
-    const cell = (v: string) => {
-      const safe = /^[=+\-@\t\r]/.test(v) ? `'${v}` : v
-      return /[",;\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe
-    }
     const rows = (await newsletter.allSubscribers()).map((s) =>
       [
         s.email,
@@ -4723,7 +4856,7 @@ When done, say in one or two short sentences what you changed. Reply in the pers
         s.confirmedAt?.toISOString() ?? '',
         s.unsubscribedAt?.toISOString() ?? '',
       ]
-        .map(cell)
+        .map(csvCell)
         .join(','),
     )
     const csv = `﻿email,name,status,source,created,confirmed,unsubscribed\n${rows.join('\n')}\n`
@@ -4850,11 +4983,12 @@ When done, say in one or two short sentences what you changed. Reply in the pers
   /** A try, to the person writing it (or another address): nothing is counted. */
   // Each try is an email to any address: a few an hour are plenty to check one.
   const allowNewsletterTest = createLimiter(10, 60 * 60_000)
-  app.post('/api/newsletters/:id/test', requireUser, async (c) => {
+  // Emails leave from a person in the panel: not from a program with a token, nor from the AI.
+  app.post('/api/newsletters/:id/test', requireUser, requireSession, async (c) => {
     if (!allowNewsletterTest(c.get('user').id))
       throw new ApiError(429, 'too_many_attempts', t('Troppe prove: riprova tra un’ora'))
     const found = await loadNewsletter(c.req.param('id'))
-    const input = await body(c, z.object({ to: z.email().optional() }))
+    const input = await body(c, z.object({ to: emailField.optional() }))
     const mail = await readyMail()
     await newsletterOrigin(c)
     const message = await composeNewsletter(found, null)
@@ -4866,7 +5000,7 @@ When done, say in one or two short sentences what you changed. Reply in the pers
     return c.json({ ok: true })
   })
 
-  app.post('/api/newsletters/:id/send', requireUser, async (c) => {
+  app.post('/api/newsletters/:id/send', requireUser, requireSession, async (c) => {
     const found = await loadNewsletter(c.req.param('id'))
     editable(found)
     await readyMail()
@@ -4879,7 +5013,7 @@ When done, say in one or two short sentences what you changed. Reply in the pers
     return c.json(await newsletterJson(await loadNewsletter(found.id)))
   })
 
-  app.put('/api/newsletters/:id/schedule', requireUser, async (c) => {
+  app.put('/api/newsletters/:id/schedule', requireUser, requireSession, async (c) => {
     const found = await loadNewsletter(c.req.param('id'))
     editable(found)
     const input = await body(c, z.object({ at: z.iso.datetime({ offset: true }).nullable() }))
@@ -5316,8 +5450,12 @@ When done, say in one or two short sentences what you changed. Reply in the pers
 
   /** Some hosts turn away requests that do not say who they are. */
   const IMPORT_AGENT = `Mozilla/5.0 (compatible; Materialize/${VERSION}; WordPress import)`
-  /** Sites read and waiting for their import plan, by token, for half an hour. */
-  const wpSites = new Map<string, { site: WpSite; at: number }>()
+  /**
+   * Sites read and waiting for their import plan, by token, for half an hour. `host` is the address
+   * an administrator typed: the only one that may be on the local network. An export file can name
+   * any address, so nothing in it is ever looked for there.
+   */
+  const wpSites = new Map<string, { site: WpSite; host?: string; at: number }>()
   const wpJobs = new Map<string, ImportProgress & { at: number }>()
   const forget = () => {
     const now = Date.now()
@@ -5341,6 +5479,7 @@ When done, say in one or two short sentences what you changed. Reply in the pers
       forget()
       const isForm = (c.req.header('content-type') ?? '').includes('multipart/form-data')
       let site: WpSite
+      let host: string | undefined
       try {
         if (isForm) {
           const form = await c.req.parseBody()
@@ -5362,8 +5501,9 @@ When done, say in one or two short sentences what you changed. Reply in the pers
           const headers: Record<string, string> = { accept: 'application/json', 'user-agent': IMPORT_AGENT }
           if (input.user && input.password)
             headers.authorization = `Basic ${Buffer.from(`${input.user}:${input.password.replace(/\s+/g, '')}`).toString('base64')}`
+          host = new URL(input.url).host
           const fetcher: Fetcher = async (url) => {
-            const res = await remoteFetch(url, { max: 50 * 1024 * 1024, headers, allowPrivate: true, timeout: 30_000 })
+            const res = await remoteFetch(url, { max: 50 * 1024 * 1024, headers, allowPrivate: host, timeout: 30_000 })
             return { status: res.status, headers: res.headers, text: res.bytes.toString('utf8') }
           }
           site = await readRest(input.url, fetcher, { limit: input.limit })
@@ -5379,7 +5519,7 @@ When done, say in one or two short sentences what you changed. Reply in the pers
         throw error
       }
       const token = randomBytes(16).toString('hex')
-      wpSites.set(token, { site, at: Date.now() })
+      wpSites.set(token, { site, host, at: Date.now() })
       const collections = ctx.config().collections
       const count = (kind: 'post' | 'page') => site.items.filter((i) => i.kind === kind)
       return c.json({
@@ -5425,11 +5565,11 @@ When done, say in one or two short sentences what you changed. Reply in the pers
     },
   )
 
-  /** The caller's credentials, for tools that go through the API as them. */
+  /** The caller's credentials, for the AI's tools that go through the API as them. */
   const credentialsOf = (c: Context): Record<string, string> => {
     const authorization = c.req.header('authorization')
     const cookie = c.req.header('cookie')
-    return authorization ? { authorization } : cookie ? { cookie } : {}
+    return { [AI_HEADER]: '1', ...(authorization ? { authorization } : cookie ? { cookie } : {}) }
   }
 
   /**
@@ -5480,7 +5620,7 @@ When done, reply with one short sentence.`
       { provider: ai.provider, messages: [] },
       { system, text: `Lay out the page "${doc.title}".`, tools, onEvent: () => {}, maxSteps: 30 },
     )
-    const problem = relayoutProblem(before, page.nodes)
+    const problem = relayoutProblem(before, page.nodes) ?? (sameEmbeds(before, page.nodes) ? null : embedByHand())
     if (problem) return problem
     const draft = draftData(def, { ...doc.data, [field]: restoreAlts(before, page.nodes).map(plain) })
     await content.update(doc.id, { ...draft, userId: user.id })
@@ -5535,7 +5675,7 @@ When done, reply with one short sentence.`
         try {
           res = await remoteFetch(url, {
             max: MAX_UPLOAD,
-            allowPrivate: true,
+            allowPrivate: held.host,
             timeout: 30_000,
             headers: { 'user-agent': IMPORT_AGENT },
           })
@@ -5569,7 +5709,7 @@ When done, reply with one short sentence.`
         try {
           const res = await remoteFetch(url, {
             max: 20 * 1024 * 1024,
-            allowPrivate: true,
+            allowPrivate: held.host,
             timeout: 30_000,
             headers: { 'user-agent': IMPORT_AGENT, accept: 'text/html' },
           })
@@ -5742,16 +5882,32 @@ When done, reply with one short sentence.`
     if (!file) return c.json({ error: { code: 'not_found', message: 'Not found' } }, 404)
     return c.body(fileBody(file.path), 200, {
       'content-type': file.type,
-      'cache-control': 'public, max-age=31536000, immutable',
+      'cache-control': 'temporary' in file ? 'no-store' : 'public, max-age=31536000, immutable',
     })
   }
   // ---------- fonts: Google Fonts served from this site ----------
 
   app.get('/api/fonts', requireUser, async (c) => c.json({ items: await fonts.list() }))
 
+  /**
+   * A font not here yet is downloaded from the catalog: enough for any page opened for the first
+   * time, not for a stranger who asks for the whole catalog, one after another, to fill the disk.
+   * People in the panel try as many as they like.
+   */
+  const allowFont = createLimiter(60, 10 * 60_000)
+  const allowFonts = createLimiter(600, 60 * 60_000)
+  const mayDownload = async (c: Context<Env>) => {
+    const token = getCookie(c, SESSION_COOKIE)
+    if (token && (await auth.userForSession(token))) return true
+    return allowFont(visitor(c)) && allowFonts('all')
+  }
+  const tooManyFonts = (c: Context<Env>) =>
+    c.text('Too many requests', 429, { 'cache-control': 'no-store', 'retry-after': '600' })
+
   app.get('/fonts/:file', async (c) => {
     const id = c.req.param('file').replace(/\.css$/, '')
     if (!c.req.param('file').endsWith('.css') || !FONT_ID.test(id)) return c.text('Not found', 404)
+    if (!(await fonts.has(id)) && !(await mayDownload(c))) return tooManyFonts(c)
     try {
       return c.body(await fonts.css(id), 200, {
         'content-type': 'text/css; charset=utf-8',
@@ -5765,6 +5921,7 @@ When done, reply with one short sentence.`
   app.get('/fonts/:id/:file', async (c) => {
     const { id, file } = c.req.param()
     if (!FONT_ID.test(id) || !FONT_FILE.test(file)) return c.text('Not found', 404)
+    if (!(await fonts.has(id, file)) && !(await mayDownload(c))) return tooManyFonts(c)
     try {
       return c.body(new Uint8Array(await fonts.file(id, file)), 200, {
         'content-type': 'font/woff2',

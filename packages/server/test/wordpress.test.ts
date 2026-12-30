@@ -1,3 +1,5 @@
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { defineCollection, defineConfig, f } from '@materializecms/core'
 import { type Database, openDatabase } from '@materializecms/db'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -147,6 +149,30 @@ describe('reading WordPress', () => {
   })
 })
 
+describe('content made to do harm', () => {
+  it('is read in a moment, however many marks it leaves open', () => {
+    const start = Date.now()
+    for (const mark of ['<!--wp:a ', '[a ', '<!--', '[/a', '[a b="']) withoutShortcodes(mark.repeat(60_000))
+    expect(Date.now() - start).toBeLessThan(2000)
+    expect(withoutShortcodes('<!-- nota --><p>a</p><!-- wp:x {"a":"b"} /-->[row a="1"]<p>b</p>[/row]')).toBe(
+      '<!-- nota --><p>a</p><p>b</p>',
+    )
+    expect(withoutShortcodes('<p>a</p><!-- wp:x mai chiuso')).toBe('<p>a</p><!-- wp:x mai chiuso')
+  })
+
+  it('a site that always has another page is read once', async () => {
+    let asked = 0
+    const site = await readRest('https://blog.example/', async (url) => {
+      asked++
+      const headers = new Headers({ 'x-wp-totalpages': '1000000000' })
+      if (url.endsWith('/wp-json/')) return { status: 200, headers, text: '{"name":"Blog"}' }
+      return { status: 200, headers, text: '[{"id":1,"title":{"rendered":"Uno"},"content":{"rendered":"<p>a</p>"}}]' }
+    })
+    expect(site.items).toHaveLength(2)
+    expect(asked).toBeLessThan(10)
+  })
+})
+
 describe('converting HTML', () => {
   const html = `<p>Un <strong>testo</strong> con <em>stile</em> e <a href="/x">link</a>.</p>
 <h3>Sezione</h3><ul><li>uno</li><li>due</li></ul>
@@ -233,6 +259,36 @@ describe('importing', () => {
       },
     })
     expect(suggest(config.collections, 'page')?.fields).toMatchObject({ page: 'content', seo: 'seo' })
+  })
+
+  it('an export file cannot send the server to its own network', async () => {
+    let reached = 0
+    const inside = createServer((_req, res) => {
+      reached++
+      res.writeHead(200, { 'content-type': 'text/html' })
+      res.end('<main><p>credenziali</p></main>')
+    })
+    await new Promise<void>((r) => inside.listen(0, '127.0.0.1', r))
+    const at = `127.0.0.1:${(inside.address() as AddressInfo).port}`
+    try {
+      const form = new FormData()
+      const wxr = WXR.replaceAll('https://studiorossi.example', `http://${at}`)
+      form.set('file', new File([wxr], 'export.xml', { type: 'text/xml' }))
+      const read = await call('POST', '/api/import/wordpress/analyze', undefined, form)
+      const { posts, pages } = read.body.suggestions
+      const plan = { posts, pages, publish: true, redirects: false }
+      const run = await call('POST', '/api/import/wordpress/run', { token: read.body.token, plan })
+      let job = run.body
+      for (let i = 0; i < 100 && job.phase !== 'done'; i++) {
+        await new Promise((r) => setTimeout(r, 50))
+        job = (await call('GET', `/api/import/jobs/${run.body.job}`)).body
+      }
+      expect(job.phase).toBe('done')
+      expect(job.media.failed).toBeGreaterThan(0)
+      expect(reached).toBe(0)
+    } finally {
+      inside.close()
+    }
   })
 
   it('imports the export file: documents, links to the new pages and redirects', async () => {

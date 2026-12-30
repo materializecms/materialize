@@ -87,6 +87,9 @@ export const services: Record<string, string> = {
   'il servizio ha risposto {status}': 'the service answered {status}',
   'Il servizio {host} non si trova: controlla l’indirizzo': 'The service {host} cannot be found: check the address',
   'Il servizio non risponde ({cause})': 'The service does not answer ({cause})',
+  'Il servizio manda una risposta troppo lunga': 'The service sends an answer that is too long',
+  'L’elenco dei file del servizio non finisce: controlla la cartella dei backup':
+    'The service’s list of files never ends: check the backup folder',
   'Risposta vuota': 'Empty response',
   'Il download si è interrotto ({cause}): riprova': 'The download was interrupted ({cause}): try again',
   'Creazione della cartella dei backup': 'Creating the backup folder',
@@ -98,6 +101,8 @@ export const services: Record<string, string> = {
   'La chiave di ripristino non è valida: deve iniziare con mzk1-':
     'The recovery key is not valid: it must start with mzk1-',
   'Non è un file di backup cifrato da Materialize': 'This is not a backup file encrypted by Materialize',
+  'Questo file è una copia di {name}, ma ha un altro nome: qualcuno potrebbe averlo scambiato.':
+    'This file is a copy of {name}, but it has another name: someone may have swapped it.',
   'Il file è incompleto': 'The file is incomplete',
   'Il file è danneggiato': 'The file is damaged',
   'Chiave sbagliata, oppure il file è stato modificato': 'Wrong key, or the file has been changed',

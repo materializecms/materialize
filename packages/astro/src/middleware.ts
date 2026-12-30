@@ -17,9 +17,11 @@ export const onRequest: MiddlewareHandler = async (context, next) => {
     const path = context.url.pathname.slice(0, -3)
     const page = await next(path === '/index' ? '/' : path)
     if (page.status !== 200) return page
-    return new Response(htmlToMarkdown(await page.text(), context.site), {
-      headers: { 'content-type': 'text/markdown; charset=utf-8' },
-    })
+    // What the page says about itself (not to be kept, not to be indexed) holds for its text too.
+    const headers = new Headers(page.headers)
+    for (const name of ['content-length', 'content-encoding', 'etag']) headers.delete(name)
+    headers.set('content-type', 'text/markdown; charset=utf-8')
+    return new Response(htmlToMarkdown(await page.text(), context.site), { headers })
   }
   const response = await next()
   if (!context.url.pathname.startsWith('/_materialize/share/')) return response

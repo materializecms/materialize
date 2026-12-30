@@ -18,7 +18,7 @@ let app: ReturnType<typeof createApp>
 
 function client() {
   let cookie = ''
-  return async (method: string, path: string, json?: unknown) => {
+  const call = async (method: string, path: string, json?: unknown) => {
     const res = await app.request(path, {
       method,
       headers: {
@@ -33,6 +33,20 @@ function client() {
     const text = await res.text()
     return { status: res.status, body: text ? JSON.parse(text) : null }
   }
+  return Object.assign(call, { cookie: () => cookie })
+}
+
+/** An administrator and an editor, both signed in. */
+async function people() {
+  const admin = client()
+  await admin('POST', '/api/setup', { email: 'a@prova.example', name: 'A', password: 'una-password-lunga' })
+  const { body: invite } = await admin('POST', '/api/users/invites', { email: 'e@prova.example', role: 'editor' })
+  const editor = client()
+  await editor('POST', `/api/invites/${invite.link.split('/').pop()}/accept`, {
+    name: 'E',
+    password: 'password-editor',
+  })
+  return { admin, editor }
 }
 
 const section = (html?: string) => [
@@ -82,5 +96,62 @@ describe('custom code', () => {
         })
       ).status,
     ).toBe(403)
+  })
+
+  it('counts however its id is written', async () => {
+    const { editor } = await people()
+    for (const id of [undefined, 7, null, ['x']]) {
+      const block = { id, type: 'embed', html: '<script>x</script>' }
+      const page = [{ id: 's1', type: 'frame', children: [block] }]
+      const { status } = await editor('POST', '/api/collections/pages', { data: { title: 'X', page } })
+      expect([403, 422]).toContain(status)
+      const globals = { g: { id: 'g', type: 'frame', children: [block] } }
+      expect([403, 422]).toContain((await editor('PUT', '/api/globals', { globals })).status)
+      const variants = [{ id: 'v', name: 'v', node: { id: 'r', type: 'frame', children: [block] } }]
+      const components = { c: { id: 'c', name: 'C', variants } }
+      expect([403, 422]).toContain((await editor('PUT', '/api/components', { components })).status)
+    }
+    const form = { id: 5, type: 'frame', form: { to: 'x@altrove.example' }, children: [] }
+    const { status } = await editor('POST', '/api/collections/pages', { data: { title: 'X', page: [form] } })
+    expect([403, 422]).toContain(status)
+  })
+
+  it('is out of reach of tokens and of the AI, even for an administrator', async () => {
+    const { admin } = await people()
+    const { body: made } = await admin('POST', '/api/tokens', { name: 'Prova' })
+    const put = (headers: Record<string, string>, path: string, json: unknown) =>
+      app.request(path, {
+        method: 'PUT',
+        headers: { origin: 'http://localhost', 'content-type': 'application/json', ...headers },
+        body: JSON.stringify(json),
+      })
+    const globals = { g: { id: 'g', type: 'frame', children: [{ id: 'e', type: 'embed', html: 'x' }] } }
+    const token = { authorization: `Bearer ${made.token}` }
+    expect((await put(token, '/api/globals', { globals })).status).toBe(403)
+    // The assistant's own calls carry the administrator's session, and this mark.
+    const session = { cookie: admin.cookie(), 'x-mz-ai': '1' }
+    expect((await put(session, '/api/globals', { globals })).status).toBe(403)
+    expect((await admin('PUT', '/api/globals', { globals })).status).toBe(200)
+  })
+
+  it('does not get in through the theme', async () => {
+    const { admin } = await people()
+    const theme = {
+      cursor: 'dot"><script>alert(1)</script>',
+      display: "x'}</style><script>",
+      colors: { light: { bg: '</style>' } },
+    }
+    await admin('PUT', '/api/theme', { theme })
+    const { body } = await admin('GET', '/api/theme')
+    expect(JSON.stringify(body)).not.toContain('<')
+  })
+
+  it('refuses a component that contains itself', async () => {
+    const { editor } = await people()
+    const node = { id: 'r', type: 'frame', children: [{ id: 'k', type: 'frame', component: 'c' }] }
+    const components = { c: { id: 'c', name: 'Giro', variants: [{ id: 'v', name: 'v', node }] } }
+    const { status, body } = await editor('PUT', '/api/components', { components })
+    expect(status).toBe(422)
+    expect(body.error.message).toContain('Giro')
   })
 })

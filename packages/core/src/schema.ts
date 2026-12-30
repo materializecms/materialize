@@ -84,7 +84,8 @@ export interface MaterializeConfig {
   /**
    * `trustProxy`: the site runs behind a proxy (Cloudflare, Nginx, the host's load balancer) that
    * sets X-Forwarded-For; only then is that header used to know who is connecting. `true` is one
-   * proxy; a number is how many proxies in a row (Cloudflare in front of Caddy: 2).
+   * proxy; a number is how many proxies in a row (Cloudflare in front of Caddy: 2, with Caddy set to
+   * trust Cloudflare, see docs/security.md). MATERIALIZE_TRUST_PROXY, when set, wins over this.
    */
   server: { port: number; trustProxy: boolean | number }
 }

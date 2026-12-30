@@ -1,7 +1,7 @@
 import { createReadStream, createWriteStream } from 'node:fs'
 import { mkdir, readdir, rename, rm, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { Readable } from 'node:stream'
+import { pipeline as pipe, Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createGunzip, createGzip } from 'node:zlib'
 
@@ -59,11 +59,12 @@ async function* tarBlocks(entries: ArchiveEntry[]): AsyncGenerator<Buffer> {
     if (!info?.isFile()) continue
     yield header(entry.name, info.size, info.mtime)
     let written = 0
-    for await (const chunk of createReadStream(entry.path)) {
-      written += (chunk as Buffer).length
-      yield chunk as Buffer
-    }
-    // A file that grew while being read would break the archive: it is cut to the size declared.
+    // A file that grows while being read would break the archive: only the size declared is taken.
+    if (info.size)
+      for await (const chunk of createReadStream(entry.path, { end: info.size - 1 })) {
+        written += (chunk as Buffer).length
+        yield chunk as Buffer
+      }
     if (written !== info.size) throw new Error(`${entry.name} changed while being archived`)
     const pad = (BLOCK - (info.size % BLOCK)) % BLOCK
     if (pad) yield Buffer.alloc(pad)
@@ -71,10 +72,13 @@ async function* tarBlocks(entries: ArchiveEntry[]): AsyncGenerator<Buffer> {
   yield Buffer.alloc(BLOCK * 2)
 }
 
-/** The archive as a stream of gzip bytes. */
+/** The archive as a stream of gzip bytes; a file that cannot be read ends it with that error. */
 export function tarGz(entries: ArchiveEntry[]): Readable {
-  return Readable.from(tarBlocks(entries)).pipe(createGzip())
+  return pipe(Readable.from(tarBlocks(entries)), createGzip(), () => {})
 }
+
+/** An archive uncompressed; one that cannot be read, or is cut short, throws while being read. */
+const unpacked = (file: string): Readable => pipe(createReadStream(file), createGunzip(), () => {})
 
 /** Every file of a folder (not the dot-folders such as .cache), as archive entries under `prefix`. */
 export async function folderEntries(dir: string, prefix: string): Promise<ArchiveEntry[]> {
@@ -122,8 +126,7 @@ export async function extractTarGz(file: string, place: (name: string) => string
     }
   }
   try {
-    const gunzip = createReadStream(file).pipe(createGunzip())
-    for await (const chunk of gunzip) {
+    for await (const chunk of unpacked(file)) {
       buffer = Buffer.concat([buffer, chunk as Buffer])
       while (!ended) {
         if (current) {
@@ -197,11 +200,14 @@ export async function saveStream(stream: Readable, path: string): Promise<void> 
 /** What an archive holds, read from its headers without writing anything. */
 export interface ArchiveContents {
   entries: { name: string; size: number }[]
-  /** Uncompressed size of every file together. */
+  /** Uncompressed size of every file together, headers included. */
   total: number
   /** Small files read whole (the manifest), and the first bytes of others (the database). */
   peeked: Map<string, Buffer>
 }
+
+/** The most files an archive can hold: far beyond any site, well within the memory. */
+const ENTRIES_MAX = 500_000
 
 /**
  * Reads a .tar.gz through to its end: a cut or broken archive throws, so it is refused before
@@ -219,8 +225,7 @@ export async function inspectTarGz(
   let buffer = Buffer.alloc(0)
   let current: { name: string; remaining: number; pad: number; want: number; got: Buffer[] } | null = null
   let ended = false
-  const gunzip = createReadStream(file).pipe(createGunzip())
-  for await (const chunk of gunzip) {
+  for await (const chunk of unpacked(file)) {
     buffer = Buffer.concat([buffer, chunk as Buffer])
     while (!ended) {
       if (current) {
@@ -261,9 +266,10 @@ export async function inspectTarGz(
       const type = field(156, 1)
       const isFile = type === '0' || type === ''
       if (isFile) entries.push({ name, size })
-      // Every entry is unpacked to be read, files or not: all of them count.
-      total += size
-      if (total > maxTotal) throw new Error('The archive is too large once unpacked')
+      // Every entry is unpacked to be read, files or not: all of them count, with their header, or
+      // millions of empty ones would weigh nothing here and fill the memory.
+      total += size + BLOCK
+      if (total > maxTotal || entries.length > ENTRIES_MAX) throw new Error('The archive is too large once unpacked')
       current = {
         name,
         remaining: size,

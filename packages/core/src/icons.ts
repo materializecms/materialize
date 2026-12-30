@@ -286,6 +286,22 @@ const CASED: Record<string, string> = {
   preserveaspectratio: 'preserveAspectRatio',
 }
 
+/** The longest drawing kept: far beyond an icon or a logo, and cheap to clean at every render. */
+const SVG_MAX = 300_000
+
+/** Takes out everything between two marks, reading the text once; a mark never closed stays. */
+function cutBetween(text: string, open: string, close: string): string {
+  let out = ''
+  let at = 0
+  for (;;) {
+    const start = text.indexOf(open, at)
+    const end = start < 0 ? -1 : text.indexOf(close, start + open.length)
+    if (end < 0) return out + text.slice(at)
+    out += text.slice(at, start)
+    at = end + close.length
+  }
+}
+
 /**
  * Custom SVG, kept to drawing. The drawing is rebuilt from scratch: only the elements and attributes
  * above survive, with their values escaped, and a reference may only point inside the drawing
@@ -294,17 +310,19 @@ const CASED: Record<string, string> = {
  * what was pasted is not an SVG.
  */
 export function sanitizeSvg(svg: string): string {
-  const source = svg.replace(/<!--[\s\S]*?-->/g, '').replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, '')
+  if (typeof svg !== 'string' || svg.length > SVG_MAX) return ''
+  const source = cutBetween(cutBetween(svg, '<!--', '-->'), '<![CDATA[', ']]>')
   if (!/<svg[\s>]/i.test(source)) return ''
   const out: string[] = []
   const open: string[] = []
   // Content of these is never kept, even when an allowed element hides inside.
   let skip = 0
   const SKIPPED = /^(script|style|foreignobject|title|desc|metadata|a|iframe|object|embed)$/
-  for (const m of source.matchAll(/<\s*(\/?)\s*([a-zA-Z][\w:.-]*)([^>]*?)(\/?)\s*>/g)) {
+  // Each tag is read up to the next angle bracket: one that never closes costs only its own length.
+  for (const m of source.matchAll(/<\s*(?:(\/)\s*)?([a-zA-Z][\w:.-]*)([^<>]*)>/g)) {
     const closing = m[1] === '/'
     const name = (m[2] ?? '').toLowerCase()
-    const selfClosing = m[4] === '/' || /\/\s*$/.test(m[3] ?? '')
+    const selfClosing = (m[3] ?? '').trimEnd().endsWith('/')
     if (SKIPPED.test(name)) {
       if (!selfClosing) skip += closing ? -1 : 1
       if (skip < 0) skip = 0
@@ -345,7 +363,7 @@ export function iconSvg(p: { icon?: string | null; svg?: string | null; strokeW?
   if (p.svg) {
     let clean = sanitizeSvg(p.svg)
     // Line icons from a library: their stroke follows the element's weight.
-    if (p.strokeW) clean = clean.replace(/stroke-width="[^"]*"/g, `stroke-width="${Number(p.strokeW)}"`)
+    if (p.strokeW) clean = clean.replace(/stroke-width="[^"]*"/g, `stroke-width="${Number(p.strokeW) || 0}"`)
     // Custom drawings take the element's size; their own colors stay unless they use currentColor.
     return clean.replace(
       /^<svg\b([^>]*)>/i,
@@ -354,11 +372,12 @@ export function iconSvg(p: { icon?: string | null; svg?: string | null; strokeW?
   }
   const name = p.icon ?? 'ArrowRight'
   if (name.startsWith('shape:')) {
-    const shape = SHAPES[name.slice(6)] ?? SHAPES.circle
+    const key = name.slice(6)
+    const shape = Object.hasOwn(SHAPES, key) ? SHAPES[key] : SHAPES.circle
     if (!shape) return ''
     return `<svg ${fill} viewBox="${shape[0]}" fill="currentColor" preserveAspectRatio="none">${shape[1]}</svg>`
   }
-  const node = (LUCIDE[name] ?? LUCIDE.ArrowRight)?.[0] ?? []
+  const node = ((Object.hasOwn(LUCIDE, name) && LUCIDE[name]) || LUCIDE.ArrowRight)?.[0] ?? []
   const inner = node
     .map(
       ([tag, attrs]) =>
@@ -367,5 +386,5 @@ export function iconSvg(p: { icon?: string | null; svg?: string | null; strokeW?
           .join(' ')}/>`,
     )
     .join('')
-  return `<svg ${fill} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${p.strokeW ?? 1.5}" stroke-linecap="round" stroke-linejoin="round">${inner}</svg>`
+  return `<svg ${fill} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${Number(p.strokeW ?? 1.5) || 0}" stroke-linecap="round" stroke-linejoin="round">${inner}</svg>`
 }

@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
 import { mkdtemp, open, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, relative, resolve } from 'node:path'
+import { basename, join, relative, resolve } from 'node:path'
 import type { Backups } from './backups.ts'
 import {
   createS3Storage,
@@ -20,7 +20,9 @@ import { t } from './t.ts'
  * Encryption: AES-256-GCM with a random key made by Materialize, the "recovery key", shown once
  * to the administrator. Whoever reads the bucket or the WebDAV folder sees noise. Files are
  * encrypted in blocks of 1 MiB, each authenticated, the last one marked: a file cut short (an
- * upload that stopped) is refused instead of giving back half a database.
+ * upload that stopped) is refused instead of giving back half a database. Each file also carries its
+ * own name, authenticated with the rest: an old copy of the database cannot be passed off as today's
+ * by renaming it on the storage. Copies made before 0.11 (mark MZB1) have no name and are still read.
  */
 
 export interface OffsiteSettings {
@@ -44,7 +46,8 @@ export interface OffsiteStatus {
 
 export const DEFAULT_OFFSITE: OffsiteSettings = { kind: 'off', keep: 30 }
 const KEY_MARK = 'mzk1-'
-const MAGIC = Buffer.from('MZB1')
+const MAGIC = Buffer.from('MZB2')
+const MAGIC_UNNAMED = Buffer.from('MZB1')
 const BLOCK = 1024 * 1024
 /** Encrypted files end with this, so they are told apart from anything else in the folder. */
 export const SUFFIX = '.mzb'
@@ -68,20 +71,29 @@ const nonceOf = (prefix: Buffer, index: number) => {
   return n
 }
 
-/** Encrypts `source` into `target` (block by block: large videos never sit in memory). */
-export async function encryptFile(source: string, target: string, key: Buffer): Promise<void> {
+/** What each block is sealed with besides its content: whether it is the last, and the file's name. */
+const sealedWith = (last: boolean, name: Buffer) => Buffer.concat([Buffer.from([last ? 1 : 0]), name])
+
+/**
+ * Encrypts `source` into `target` (block by block: large videos never sit in memory). `name` is where
+ * it goes on the storage, without the suffix: "database/content-….db".
+ */
+export async function encryptFile(source: string, target: string, key: Buffer, name: string): Promise<void> {
   const input = await open(source, 'r')
   const output = await open(target, 'w')
   try {
     const { size } = await input.stat()
     const blocks = Math.max(1, Math.ceil(size / BLOCK))
     const prefix = randomBytes(8)
-    await output.write(Buffer.concat([MAGIC, prefix]))
+    const label = Buffer.from(name)
+    const length = Buffer.alloc(2)
+    length.writeUInt16BE(label.length)
+    await output.write(Buffer.concat([MAGIC, prefix, length, label]))
     const buffer = Buffer.alloc(BLOCK)
     for (let i = 0; i < blocks; i++) {
       const { bytesRead } = await input.read(buffer, 0, BLOCK, i * BLOCK)
       const cipher = createCipheriv('aes-256-gcm', key, nonceOf(prefix, i))
-      cipher.setAAD(Buffer.from([i === blocks - 1 ? 1 : 0]))
+      cipher.setAAD(sealedWith(i === blocks - 1, label))
       const sealed = Buffer.concat([cipher.update(buffer.subarray(0, bytesRead)), cipher.final(), cipher.getAuthTag()])
       const length = Buffer.alloc(4)
       length.writeUInt32BE(bytesRead)
@@ -93,17 +105,36 @@ export async function encryptFile(source: string, target: string, key: Buffer): 
   }
 }
 
-/** The other way; throws on a wrong key, a changed file or one cut short. */
-export async function decryptFile(source: string, target: string, key: Buffer): Promise<void> {
+/**
+ * The other way; throws on a wrong key, a changed file, one cut short, or one that `named` does not
+ * recognise: it is given the name the file was sent with.
+ */
+export async function decryptFile(
+  source: string,
+  target: string,
+  key: Buffer,
+  named: (name: string) => boolean = () => true,
+): Promise<void> {
   const input = await open(source, 'r')
   const output = await open(target, 'w')
   let ok = false
   try {
     const head = Buffer.alloc(12)
     await input.read(head, 0, 12, 0)
-    if (!head.subarray(0, 4).equals(MAGIC)) throw new Error(t('Non è un file di backup cifrato da Materialize'))
+    const mark = head.subarray(0, 4)
+    if (!mark.equals(MAGIC) && !mark.equals(MAGIC_UNNAMED))
+      throw new Error(t('Non è un file di backup cifrato da Materialize'))
     const prefix = head.subarray(4, 12)
     let position = 12
+    let label = Buffer.alloc(0)
+    if (mark.equals(MAGIC)) {
+      const length = Buffer.alloc(2)
+      await input.read(length, 0, 2, position)
+      label = Buffer.alloc(length.readUInt16BE())
+      if ((await input.read(label, 0, label.length, position + 2)).bytesRead < label.length)
+        throw new Error(t('Il file è incompleto'))
+      position += 2 + label.length
+    }
     for (let i = 0; ; i++) {
       const length = Buffer.alloc(4)
       if ((await input.read(length, 0, 4, position)).bytesRead < 4) throw new Error(t('Il file è incompleto'))
@@ -115,7 +146,7 @@ export async function decryptFile(source: string, target: string, key: Buffer): 
       position += 4 + size + 16
       const end = position >= (await input.stat()).size
       const decipher = createDecipheriv('aes-256-gcm', key, nonceOf(prefix, i))
-      decipher.setAAD(Buffer.from([end ? 1 : 0]))
+      decipher.setAAD(sealedWith(end, label))
       decipher.setAuthTag(sealed.subarray(size))
       try {
         await output.write(Buffer.concat([decipher.update(sealed.subarray(0, size)), decipher.final()]))
@@ -128,6 +159,12 @@ export async function decryptFile(source: string, target: string, key: Buffer): 
       }
       if (end) break
     }
+    // Known to be true only now that every block has been checked.
+    const name = label.toString('utf8')
+    if (name && !named(name))
+      throw new Error(
+        t('Questo file è una copia di {name}, ma ha un altro nome: qualcuno potrebbe averlo scambiato.', { name }),
+      )
     ok = true
   } finally {
     await input.close()
@@ -194,7 +231,7 @@ export async function runOffsite(
     if (!remote.has('LEGGIMI.txt')) await storage.putText('LEGGIMI.txt', README)
     const send = async (local: string, remoteKey: string) => {
       const sealed = join(work, 'file')
-      await encryptFile(local, sealed, key)
+      await encryptFile(local, sealed, key, remoteKey.slice(0, -SUFFIX.length))
       await storage.put(remoteKey, sealed)
       await rm(sealed, { force: true })
     }
@@ -262,7 +299,10 @@ export async function decryptTree(source: string, key: Buffer): Promise<string[]
   const done: string[] = []
   for (const file of files) {
     const target = file.endsWith(SUFFIX) ? file.slice(0, -SUFFIX.length) : `${file}.decifrato`
-    await decryptFile(file, target, key)
+    // Only a part of the folder may have been downloaded: what there is of the path must match.
+    const here = info.isDirectory() ? relative(source, target).split('\\').join('/') : basename(target)
+    const ends = (a: string, b: string) => `/${a}`.normalize('NFC').endsWith(`/${b}`.normalize('NFC'))
+    await decryptFile(file, target, key, (name) => !file.endsWith(SUFFIX) || ends(name, here) || ends(here, name))
     done.push(target)
   }
   return done

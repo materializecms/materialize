@@ -27,9 +27,15 @@ export function ProfileDialog({ open, onClose }: { open: boolean; onClose: () =>
     try {
       if (name.trim() && name.trim() !== user.name) await api.updateMe({ name: name.trim() })
       if (emailChanged) await api.changeEmail({ email: email.trim(), password: confirm })
-      if (next) await api.changePassword({ current, next })
+      const tokens = next ? (await api.changePassword({ current, next })).tokensRevoked : 0
       await queryClient.invalidateQueries({ queryKey: ['me'] })
-      toast(next ? t('Profilo e password aggiornati') : t('Profilo aggiornato'))
+      toast(
+        tokens
+          ? t('Password cambiata. I token di accesso non valgono più: creane di nuovi per i programmi che li usavano')
+          : next
+            ? t('Profilo e password aggiornati')
+            : t('Profilo aggiornato'),
+      )
       setCurrent('')
       setNext('')
       setConfirm('')
@@ -142,7 +148,9 @@ export function ProfileDialog({ open, onClose }: { open: boolean; onClose: () =>
               minLength={10}
               autoComplete="new-password"
             />
-            <p className="text-[13px] text-fg3">{t('Gli altri dispositivi verranno disconnessi.')}</p>
+            <p className="text-[13px] text-fg3">
+              {t('Gli altri dispositivi verranno disconnessi e i tuoi token di accesso revocati.')}
+            </p>
           </fieldset>
           {error && <p className="text-[14px] text-danger">{error}</p>}
           <div className="-mx-5 flex justify-end gap-2 border-t border-line px-5 pt-3">

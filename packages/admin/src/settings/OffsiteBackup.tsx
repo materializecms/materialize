@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { CircleAlert, CircleCheck, CloudUpload, Copy, Download, KeyRound } from 'lucide-react'
 import { type FormEvent, type ReactNode, useEffect, useState } from 'react'
+import { PasswordDialog } from '../components/PasswordDialog.tsx'
 import { Button, Dialog, Input, Segmented, toast } from '../components/ui.tsx'
 import { api, type OffsiteForm, type OffsiteState } from '../lib/api.ts'
 import { fullDate, relativeTime } from '../lib/format.ts'
@@ -305,10 +306,13 @@ export function OffsiteBackup() {
       <RecoveryKeyDialog recoveryKey={shownKey} onClose={() => setShownKey(null)} />
       <PasswordDialog
         open={askPassword}
+        title={t('Mostra la chiave di ripristino')}
+        label={t('Mostra')}
         onClose={() => setAskPassword(false)}
-        onKey={(k) => {
+        onConfirm={async (password) => {
+          const { recoveryKey } = await api.offsiteKey(password)
           setAskPassword(false)
-          setShownKey(k)
+          setShownKey(recoveryKey)
         }}
       />
     </>
@@ -377,61 +381,6 @@ function RecoveryKeyDialog({ recoveryKey, onClose }: { recoveryKey: string | nul
         <input type="checkbox" checked={kept} onChange={(e) => setKept(e.target.checked)} className="size-4" />
         {t('L’ho salvata in un posto sicuro')}
       </label>
-    </Dialog>
-  )
-}
-
-function PasswordDialog({
-  open,
-  onClose,
-  onKey,
-}: {
-  open: boolean
-  onClose: () => void
-  onKey: (key: string) => void
-}) {
-  const [password, setPassword] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const submit = async (e: FormEvent) => {
-    e.preventDefault()
-    e.stopPropagation()
-    setBusy(true)
-    setError(null)
-    try {
-      onKey((await api.offsiteKey(password)).recoveryKey)
-      setPassword('')
-    } catch (err) {
-      setError((err as Error).message)
-    } finally {
-      setBusy(false)
-    }
-  }
-  return (
-    <Dialog open={open} onClose={onClose} title={t('Mostra la chiave di ripristino')}>
-      <form onSubmit={submit}>
-        <p className="mb-3 text-[14px] text-fg2">{t('Per sicurezza, conferma la tua password.')}</p>
-        <Input
-          type="password"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          autoComplete="current-password"
-          aria-label={t('Password')}
-          autoFocus
-          required
-        />
-        {error && (
-          <p role="alert" className="mt-2 text-[13px] text-danger">
-            {error}
-          </p>
-        )}
-        <div className="mt-4 flex justify-end gap-2">
-          <Button onClick={onClose}>{t('Annulla')}</Button>
-          <Button type="submit" variant="primary" loading={busy}>
-            {t('Mostra')}
-          </Button>
-        </div>
-      </form>
     </Dialog>
   )
 }

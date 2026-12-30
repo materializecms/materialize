@@ -50,6 +50,8 @@ export type Length = number | string
 
 export const UNITS = ['px', '%', 'em', 'rem', 'vw', 'vh', 'ch'] as const
 const LENGTH = /^(-?\d*\.?\d+)(px|%|em|rem|vw|vh|svh|ch)$/
+/** No real length is longer: beyond this, a value is not even read. */
+const LENGTH_MAX = 40
 
 /** A Length as CSS; anything that is not a plain number with a known unit is ignored. */
 /** What a contact form does with what it receives. */
@@ -116,12 +118,15 @@ export interface FormDefinition extends FormSettings {
 }
 
 /** A form as the server checks it: its settings and the fields inside it, in page order. */
-export function formDefinition(node: PageNode): FormDefinition | null {
+export function formDefinition(element: PageNode): FormDefinition | null {
+  if (!element.form) return null
+  const node = { ...element, ...cleanProps(element) }
   if (!node.form) return null
   const fields: FormField[] = []
   const seen = new Set<string>()
-  walk(node.children ?? [], (n) => {
-    if (n.type !== 'input' || n.hidden) return
+  walk(node.children ?? [], (input) => {
+    if (input.type !== 'input' || input.hidden) return
+    const n = { ...input, ...cleanProps(input) }
     const name = inputName(n)
     if (seen.has(name)) return
     seen.add(name)
@@ -141,7 +146,7 @@ export function formDefinition(node: PageNode): FormDefinition | null {
 export function cssLength(v: Length | null | undefined, fallback = '0px'): string {
   if (v === null || v === undefined || v === '') return fallback
   if (typeof v === 'number') return Number.isFinite(v) ? `${v}px` : fallback
-  const m = LENGTH.exec(v.trim())
+  const m = v.length > LENGTH_MAX ? null : LENGTH.exec(v.trim())
   if (!m) return fallback
   // Screen heights follow the visible area on phones; widths follow the page, which on the site is
   // the screen and in the editor is the device being shown.
@@ -152,7 +157,7 @@ export function cssLength(v: Length | null | undefined, fallback = '0px'): strin
 export function splitLength(v: Length | null | undefined): { n: number | null; unit: string } {
   if (v === null || v === undefined || v === '') return { n: null, unit: 'px' }
   if (typeof v === 'number') return { n: v, unit: 'px' }
-  const m = LENGTH.exec(v.trim())
+  const m = v.length > LENGTH_MAX ? null : LENGTH.exec(v.trim())
   return m ? { n: Number(m[1]), unit: m[2] === 'svh' ? 'vh' : (m[2] as string) } : { n: null, unit: 'px' }
 }
 
@@ -622,7 +627,7 @@ export const fontId = (family: string) =>
 export function pageFontLinks(theme: Theme, nodes: PageNode[] = []): string[] {
   const families = new Set([theme.display, theme.body])
   walk(nodes, (n) => {
-    if (n.font?.family) families.add(n.font.family)
+    if (typeof n.font?.family === 'string' && n.font.family) families.add(n.font.family)
   })
   return [...families].filter((f) => !FONTS[f]).map((f) => `/fonts/${fontId(f)}.css`)
 }
@@ -831,11 +836,37 @@ export function hasOverride(n: PageNode, bp: Breakpoint): boolean {
   return !!o && Object.keys(o).length > 0
 }
 
+/**
+ * A tree every function here can walk: elements are objects with an id written as text, children are
+ * lists. What a program saved otherwise is put right or left out; a tree already sound comes back as is.
+ */
+export function soundNodes(nodes: PageNode[]): PageNode[] {
+  if (!Array.isArray(nodes)) return []
+  let changed = false
+  const out: PageNode[] = []
+  for (const n of nodes) {
+    if (!n || typeof n !== 'object' || Array.isArray(n)) {
+      changed = true
+      continue
+    }
+    let next = n
+    if (typeof n.id !== 'string' || !n.id) next = { ...next, id: `x${String(n.id ?? '').replace(/[^\w-]/g, '')}` }
+    if (n.children !== undefined) {
+      const children = soundNodes(n.children)
+      if (children !== n.children) next = { ...next, children }
+    }
+    if (next !== n) changed = true
+    out.push(next)
+  }
+  return changed ? out : nodes
+}
+
 export function walk(nodes: PageNode[], fn: (node: PageNode, parent: PageNode | null, depth: number) => void) {
   const go = (list: PageNode[], parent: PageNode | null, depth: number) => {
     for (const n of list) {
+      if (!n || typeof n !== 'object') continue
       fn(n, parent, depth)
-      if (n.children?.length) go(n.children, n, depth + 1)
+      if (Array.isArray(n.children) && n.children.length) go(n.children, n, depth + 1)
     }
   }
   go(nodes, null, 0)
@@ -1005,8 +1036,9 @@ SCHEME_MAPS.dark = SCHEME_MAPS.photo as Record<string, string>
 const SAFE_COLOR = /^(#[0-9a-f]{3,8}|rgba?\([\d\s.,%]+\)|hsla?\([\d\s.,%deg]+\)|transparent)$/i
 
 function color(C: Palette, token: string, scheme: string): string {
-  const k = SCHEME_MAPS[scheme]?.[token] ?? token
-  if (C[k]) return C[k] as string
+  const k = ownEntry(ownEntry(SCHEME_MAPS, scheme), token) ?? token
+  const named = ownEntry(C, k)
+  if (named) return named
   // A color picked freely; anything else could break out of the stylesheet.
   return SAFE_COLOR.test(token.trim()) ? token.trim() : 'inherit'
 }
@@ -1095,9 +1127,14 @@ export function richTextHtml(blocks: unknown): string {
     return h
   }
   const inline = (b: { children?: unknown[] }) => (b.children ?? []).map((r) => run(r as never)).join('')
+  // Sizes are whole numbers or nothing: they go into the markup as they are.
+  const side = (name: 'width' | 'height', v: unknown) => {
+    const n = Number(v)
+    return Number.isInteger(n) && n > 0 && n < 100_000 ? ` ${name}="${n}"` : ''
+  }
   const figure = (img?: { src?: string; alt?: string; width?: number; height?: number }) =>
     img?.src
-      ? `<figure><img src="${esc(img.src)}" alt="${esc(img.alt ?? '')}"${img.width ? ` width="${img.width}"` : ''}${img.height ? ` height="${img.height}"` : ''} loading="lazy" decoding="async"></figure>`
+      ? `<figure><img src="${esc(img.src)}" alt="${esc(img.alt ?? '')}"${side('width', img.width)}${side('height', img.height)} loading="lazy" decoding="async"></figure>`
       : ''
   let html = ''
   let list = false
@@ -1118,10 +1155,20 @@ export function richTextHtml(blocks: unknown): string {
   return list ? `${html}</ul>` : html
 }
 
+/** The blocks a rich text field holds: a page built on the canvas also has children, but is not text. */
+const RICH_BLOCKS = new Set(['paragraph', 'heading', 'quote', 'listItem', 'image'])
 const isRichText = (v: unknown) =>
   Array.isArray(v) &&
   v.length > 0 &&
-  v.every((b) => b && typeof b === 'object' && Array.isArray((b as { children?: unknown }).children))
+  v.every(
+    (b) =>
+      b &&
+      typeof b === 'object' &&
+      Array.isArray((b as { children?: unknown }).children) &&
+      RICH_BLOCKS.has((b as { type?: string }).type ?? 'paragraph') &&
+      // The elements of a page have an id, the blocks of a text do not.
+      !('id' in b),
+  )
 
 /** A field's value as text on the page: dates in words, related entries by their title. */
 export function displayValue(v: unknown, locale = 'it'): string {
@@ -1303,22 +1350,52 @@ function mapTree(n: PageNode, fn: (n: PageNode) => PageNode): PageNode {
   return out.children ? { ...out, children: out.children.map((c) => mapTree(c, fn)) } : out
 }
 
-/** Puts each component's content in place of its copies (ids become "copy~element", unique on the page). */
-export function expandComponents(nodes: PageNode[], components: Record<string, Component>, depth = 0): PageNode[] {
-  if (depth > 4) return nodes
-  return nodes.map((n) => {
-    let node = n
-    const def = n.component ? components[n.component] : undefined
-    if (def) {
-      const variant = def.variants.find((v) => v.id === n.componentVariant) ?? def.variants[0]
-      if (variant) {
+/** At most this many elements come from components on a page: far beyond any real one. */
+const MAX_EXPANDED = 50_000
+
+const ownEntry = <T>(record: Record<string, T> | null | undefined, key: unknown): T | undefined =>
+  record && typeof key === 'string' && Object.hasOwn(record, key) ? record[key] : undefined
+
+/** The variants of a component that can be drawn. */
+const variantsOf = (def: Component | undefined) =>
+  Array.isArray(def?.variants) ? def.variants.filter((v) => v?.node && typeof v.node === 'object') : []
+
+/**
+ * Puts each component's content in place of its copies (ids become "copy~element", unique on the page).
+ * A component inside its own content stays empty there, and the page stops growing past MAX_EXPANDED:
+ * a few lines of saved data can't become millions of elements.
+ */
+export function expandComponents(nodes: PageNode[], components: Record<string, Component>): PageNode[] {
+  let left = MAX_EXPANDED
+  const sizes = new Map<PageNode, number>()
+  const count = (n: PageNode) => {
+    let total = sizes.get(n)
+    if (total === undefined) {
+      total = 0
+      walk([n], () => (total as number)++)
+      sizes.set(n, total)
+    }
+    return total
+  }
+  const expand = (list: PageNode[], inside: string[]): PageNode[] =>
+    list.map((n) => {
+      let node = n
+      let around = inside
+      const def = n.component && !inside.includes(n.component) ? ownEntry(components, n.component) : undefined
+      const variants = variantsOf(def)
+      const variant = variants.find((v) => v.id === n.componentVariant) ?? variants[0]
+      const size = variant ? count(variant.node) : 0
+      if (variant && size <= left) {
+        left -= size
+        around = [...inside, n.component as string]
         const prefix = `${n.id}${SEP}`
-        const tree = mapTree(structuredClone(variant.node), (c) => {
-          const own = n.overrides?.[c.id]
+        const source = soundNodes([variant.node])[0] as PageNode
+        const tree = mapTree(structuredClone(source), (c) => {
+          const own = ownEntry(n.overrides, c.id)
           // A copy changes its content only (OVERRIDE_KEYS): never code, forms, styles or the element itself.
           const kept: Partial<PageNode> = {}
           if (own) for (const k of OVERRIDE_KEYS) if (k in own) (kept as Record<string, unknown>)[k] = own[k]
-          return { ...c, ...kept, id: c.id === variant.node.id ? n.id : prefix + c.id }
+          return { ...c, ...kept, id: c.id === source.id ? n.id : prefix + c.id }
         })
         const placement: Partial<PageNode> = {}
         for (const k of PLACEMENT_KEYS)
@@ -1330,16 +1407,42 @@ export function expandComponents(nodes: PageNode[], components: Record<string, C
           componentVariant: variant.id,
           overrides: n.overrides ?? null,
         }
-        const hover = n.hoverVariant ? def.variants.find((v) => v.id === n.hoverVariant) : undefined
+        const hover = n.hoverVariant ? variants.find((v) => v.id === n.hoverVariant) : undefined
         if (hover && hover.id !== variant.id) {
           const id = node.id
           // The hover states are made on every expansion: they never go back into the component.
-          node = { ...withHoverVariant({ ...node, id: variant.node.id }, hover.node, prefix), id }
+          node = { ...withHoverVariant({ ...node, id: source.id }, hover.node, prefix), id }
         }
       }
+      return node.children ? { ...node, children: expand(node.children, around) } : node
+    })
+  return expand(soundNodes(nodes), [])
+}
+
+/** The first component that contains itself, directly or through another one: it could never be drawn whole. */
+export function componentInItself(components: Record<string, Component>): Component | null {
+  const uses = (def: Component) => {
+    const ids = new Set<string>()
+    for (const v of variantsOf(def)) walk([v.node], (n) => n.component && ids.add(n.component))
+    return ids
+  }
+  const done = new Set<string>()
+  const visit = (id: string, path: string[]): Component | null => {
+    const def = ownEntry(components, id)
+    if (!def || done.has(id)) return null
+    if (path.includes(id)) return def
+    for (const next of uses(def)) {
+      const found = visit(next, [...path, id])
+      if (found) return found
     }
-    return node.children ? { ...node, children: expandComponents(node.children, components, depth + 1) } : node
-  })
+    done.add(id)
+    return null
+  }
+  for (const id of Object.keys(components)) {
+    const found = visit(id, [])
+    if (found) return found
+  }
+  return null
 }
 
 /**
@@ -1355,10 +1458,14 @@ export function collapseComponents(
     list.map((raw) => {
       const n = raw.children ? { ...raw, children: visit(raw.children) } : raw
       // Each copy is compared with the component as it was: only copies that changed update it.
-      const def = n.component ? components[n.component] : undefined
+      const def = ownEntry(components, n.component)
       if (!def) return n
-      const variant = def.variants.find((v) => v.id === n.componentVariant) ?? def.variants[0]
+      const variants = variantsOf(def)
+      const variant = variants.find((v) => v.id === n.componentVariant) ?? variants[0]
       if (!variant) return n
+      // Left as a reference when the page was opened (a component inside itself): there is nothing to
+      // compare, and its missing content must not empty the component.
+      if (n.children === undefined && variant.node.children !== undefined) return n
       const prefix = `${n.id}${SEP}`
       const original = new Map<string, PageNode>()
       walk([variant.node], (c) => original.set(c.id, c))
@@ -1424,9 +1531,9 @@ export function detachComponent(n: PageNode): PageNode {
 
 /** Puts the shared content of global sections in place of their references. */
 export function expandGlobals(nodes: PageNode[], globals: Record<string, PageNode>): PageNode[] {
-  return nodes.map((n) => {
-    const g = n.global ? globals[n.global] : undefined
-    return g ? { ...g, id: n.id, global: n.global } : n
+  return soundNodes(nodes).map((n) => {
+    const g = ownEntry(globals, n.global)
+    return g ? { ...(soundNodes([g])[0] as PageNode), id: n.id, global: n.global } : n
   })
 }
 
@@ -1434,7 +1541,8 @@ export function expandGlobals(nodes: PageNode[], globals: Record<string, PageNod
 export function collapseGlobals(nodes: PageNode[]): { nodes: PageNode[]; globals: Record<string, PageNode> } {
   const globals: Record<string, PageNode> = {}
   const out = nodes.map((n) => {
-    if (!n.global) return n
+    // A section is shared by its name: anything else (a number, written by a program) is not one.
+    if (!n.global || typeof n.global !== 'string') return n
     const { id: _, ...content } = n
     globals[n.global] = { ...content, id: n.global }
     return { id: n.id, type: 'frame' as const, global: n.global, name: n.name }
@@ -1532,7 +1640,12 @@ const BASE_CSS = `
 const PLACEHOLDER_ICON =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5-9 9"/></svg>'
 
-const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+const esc = (s: unknown) =>
+  String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
 
 /**
  * Only web addresses, site paths, anchors, email and phone links. Browsers drop tabs and line
@@ -1551,11 +1664,12 @@ export function safeHref(href: string | undefined): string {
 
 const kebab = (k: string) => k.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)
 /**
- * A CSS value can't leave its declaration: braces would open other rules and `<` could close the
- * page's <style> element. Values come from saved pages, which editors (or an AI on their behalf)
- * write, so they are cleaned here whatever the panel allowed.
+ * A CSS value can't leave its declaration: a semicolon would add others, a comment would swallow
+ * the next ones, braces would open other rules and `<` could close the page's <style> element.
+ * Values come from saved pages, which editors (or an AI on their behalf) write, so they are
+ * cut there whatever the panel allowed.
  */
-const cssValue = (v: unknown) => String(v).replace(/[<>{}]/g, '')
+const cssValue = (v: unknown) => String(v).split(/[<>{};]|\/\*/, 1)[0] as string
 
 const decl = (s: Style) =>
   Object.entries(s)
@@ -1563,7 +1677,7 @@ const decl = (s: Style) =>
     .join(';')
 
 function textStyle(theme: Theme, style: TextStyle, bp: Breakpoint) {
-  const s = TEXT_STYLES[style] ?? TEXT_STYLES.body
+  const s = ownEntry(TEXT_STYLES, style) ?? TEXT_STYLES.body
   let size = bp === 'desktop' ? s.d : bp === 'mobile' ? s.m : (s.d + s.m) / 2
   if (s.f !== 'mono') size *= theme.scale
   let w = s.w
@@ -1855,7 +1969,7 @@ function nodeStyle(
   }
   if (isF && p.stagger) A = 'none'
   let anim: Style | null = null
-  const kf = KEYFRAMES[A]
+  const kf = ownEntry(KEYFRAMES, A)
   if (kf) {
     const dur = { s: 0.5, m: 0.9, l: 1.4 }[D] ?? 0.9
     const delay = ([0, 0.15, 0.3, 0.6][DL] ?? 0) + extra
@@ -1939,21 +2053,170 @@ function diff(base: Style, next: Style): Style {
 const SAFE_TAGS = new Set(['h1', 'h2', 'h3', 'h4', 'p'])
 const HOVERS = new Set(['none', 'lift', 'grow', 'dim', 'zoomimg'])
 
+/** What each property holds. A value of another kind is converted when it can be, else left out. */
+const PROP_KINDS: Record<'text' | 'number' | 'length' | 'object' | 'list', readonly string[]> = {
+  text: [
+    ...['name', 'width', 'shadow', 'bg', 'anim', 'animDur', 'animTrig', 'hover', 'navShape', 'pos', 'blend', 'hUnit'],
+    ...['borderColor', 'overflow', 'poster', 'html', 'inputKind', 'accept', 'fieldName', 'placeholder', 'icon', 'svg'],
+    ...[
+      'section',
+      'anchor',
+      'field',
+      'site',
+      'layout',
+      'align',
+      'justify',
+      'scheme',
+      'size',
+      'textStyle',
+      'text',
+      'langs',
+    ],
+    ...['style', 'tag', 'color', 'talign', 'src', 'alt', 'ratio', 'fit', 'href', 'variant'],
+  ],
+  number: [
+    ...['minH', 'tracking', 'leading', 'z', 'rot', 'opa', 'blurFx', 'gray', 'glass', 'span', 'rowSpan', 'strokeW'],
+    ...['cols', 'bgDim', 'weight', 'tone', 'animDelay'],
+  ],
+  length: [
+    'fixedW',
+    'maxW',
+    'padX',
+    'padY',
+    'radius',
+    'stickyTop',
+    'top',
+    'left',
+    'right',
+    'bottom',
+    'h',
+    'borderW',
+    'gap',
+    'fontSize',
+  ],
+  object: ['hoverStyle', 'gradient', 'textGradient', 'font', 'scene', 'bind', 'marquee', 'bgImage', 'focal', 'form'],
+  list: ['interactions', 'runs', 'options'],
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
+const asString = (v: unknown) => (typeof v === 'string' ? v : typeof v === 'number' ? String(v) : undefined)
+
+/** Only the properties that hold what they should: a page saved by a program must not stop the site. */
+function wellTyped(p: Record<string, unknown>) {
+  for (const k of PROP_KINDS.text) {
+    if (p[k] == null || typeof p[k] === 'string') continue
+    if (typeof p[k] === 'number') p[k] = String(p[k])
+    else delete p[k]
+  }
+  for (const k of PROP_KINDS.number) {
+    if (p[k] == null) continue
+    const n = typeof p[k] === 'number' || typeof p[k] === 'string' ? Number(p[k]) : Number.NaN
+    if (p[k] === '' || !Number.isFinite(n)) delete p[k]
+    else p[k] = n
+  }
+  for (const k of PROP_KINDS.length)
+    if (p[k] != null && typeof p[k] !== 'number' && typeof p[k] !== 'string') delete p[k]
+  for (const k of PROP_KINDS.object) if (p[k] != null && !isRecord(p[k])) delete p[k]
+  for (const k of PROP_KINDS.list) if (p[k] != null && !Array.isArray(p[k])) delete p[k]
+}
+
+/**
+ * An element as it is saved: values of the wrong kind put right, everything else as it was. A page
+ * is read in many places besides the canvas (search, feeds, summaries for machines), and each of
+ * them expects a text to be a text.
+ */
+export function soundNode(node: PageNode): PageNode {
+  const fix = <T extends Partial<NodeProps>>(p: T): T => {
+    const out = { ...p } as T & Record<string, unknown>
+    wellTyped(out)
+    if (out.runs)
+      out.runs = out.runs.filter((r) => isRecord(r) && asString(r.t) !== undefined).map((r) => ({ ...r, t: `${r.t}` }))
+    if (out.options) out.options = out.options.map(asString).filter((o) => o !== undefined)
+    if (out.interactions) out.interactions = out.interactions.filter((i) => isRecord(i))
+    return out
+  }
+  const out = fix(node)
+  if (out.over != null)
+    out.over = isRecord(out.over)
+      ? (Object.fromEntries(
+          Object.entries(out.over).flatMap(([bp, o]) => (isRecord(o) ? [[bp, fix(o)]] : [])),
+        ) as PageNode['over'])
+      : undefined
+  if (out.overrides != null && !isRecord(out.overrides)) out.overrides = null
+  return out
+}
+
+/** The same record with only the texts among these keys kept; undefined when a required one is missing. */
+function texts<T>(value: T, keys: string[], required: string[] = []): T | undefined {
+  const out = { ...(value as Record<string, unknown>) }
+  for (const k of keys) if (out[k] != null && typeof out[k] !== 'string') out[k] = asString(out[k])
+  return required.some((k) => typeof out[k] !== 'string') ? undefined : (out as T)
+}
+
 function cleanProps<P extends Partial<NodeProps>>(p: P): P {
   const out: P = { ...p }
   // Rich text comes only from a bound field while rendering (bindTo): never from what was saved.
   delete out.rich
+  wellTyped(out as Record<string, unknown>)
   if (out.tag != null && !SAFE_TAGS.has(out.tag)) delete out.tag
   if (out.hover != null && !HOVERS.has(out.hover)) delete out.hover
   if (out.focal) out.focal = { x: Number(out.focal.x) || 0, y: Number(out.focal.y) || 0 }
   if (out.site != null && !(SITE_DETAILS as readonly string[]).includes(out.site)) delete out.site
+  if (out.runs)
+    out.runs = out.runs
+      .filter((r) => isRecord(r))
+      .map((r) => ({ ...r, t: asString(r.t) ?? '', href: asString(r.href) }))
+  if (out.options) out.options = out.options.map(asString).filter((o) => o !== undefined)
+  if (out.interactions) out.interactions = out.interactions.filter((i) => isRecord(i))
+  if (out.font) out.font = texts(out.font, ['family', 'category'], ['family'])
+  if (out.gradient) out.gradient = texts(out.gradient, ['from', 'to'], ['from', 'to'])
+  if (out.textGradient) out.textGradient = texts(out.textGradient, ['from', 'to'], ['from', 'to'])
+  if (out.bgImage) out.bgImage = texts(out.bgImage, ['src', 'alt'], ['src'])
+  if (out.hoverStyle) {
+    const hs = texts(out.hoverStyle, ['on', 'bg', 'color', 'borderColor', 'shadow']) as HoverStyle
+    for (const k of ['scale', 'y', 'opa'] as const) {
+      if (hs[k] == null) continue
+      const n = Number(hs[k])
+      hs[k] = Number.isFinite(n) ? n : null
+    }
+    out.hoverStyle = hs
+  }
+  if (out.scene) {
+    const { colors } = out.scene
+    const three = Array.isArray(colors) && colors.length === 3 && colors.every((x) => typeof x === 'string')
+    out.scene = { ...out.scene, colors: three ? colors : undefined }
+  }
+  if (out.form) {
+    const reply: unknown = out.form.autoReply
+    out.form = texts(
+      {
+        ...out.form,
+        ...(reply == null ? {} : { autoReply: isRecord(reply) ? texts(reply, ['subject', 'text']) : undefined }),
+      },
+      ['name', 'subject', 'success', 'to', 'webhook'],
+    ) as typeof out.form
+  }
   // Values written straight into attributes and styles: only what the editor itself can produce.
+  if (out.strokeW != null) out.strokeW = clampNumber(out.strokeW, 0, 24, 1.5)
   if (out.inputKind != null && !INPUT_KINDS.has(out.inputKind)) delete out.inputKind
-  if (out.accept != null && !(out.accept in FILE_TYPES)) delete out.accept
+  if (out.accept != null && !Object.hasOwn(FILE_TYPES, out.accept)) delete out.accept
   if (out.bgDim != null) out.bgDim = clampNumber(out.bgDim, 0, 1, 0.45)
   if (out.marquee) out.marquee = { ...out.marquee, duration: clampNumber(out.marquee.duration, 1, 600, 30) }
-  if (out.bind)
-    out.bind = { ...out.bind, limit: out.bind.limit == null ? undefined : clampNumber(out.bind.limit, 1, 100, 12) }
+  if (out.bind) {
+    const { limit, sort, filter } = out.bind
+    out.bind = texts(
+      {
+        ...out.bind,
+        limit: limit == null ? undefined : clampNumber(limit, 1, 100, 12),
+        sort: isRecord(sort) ? texts(sort, ['field', 'dir'], ['field']) : undefined,
+        filter: isRecord(filter)
+          ? texts({ ...filter, value: filter.value ?? '' }, ['field', 'op', 'value'], ['field', 'value'])
+          : undefined,
+      },
+      ['collection', 'moreLabel'],
+      ['collection'],
+    )
+  }
   return out
 }
 
@@ -1984,12 +2247,14 @@ function bindSite(n: PageNode, site: SiteDetails): PageNode {
  * that become HTML element names or raw markup are held to what the editor itself can produce.
  */
 export function cleanNodes(nodes: PageNode[]): PageNode[] {
-  return nodes.map((n) => {
+  return soundNodes(nodes).map((n) => {
     const out = cleanProps(n)
     if (n.over)
-      out.over = Object.fromEntries(
-        Object.entries(n.over).map(([bp, o]) => [bp, o && typeof o === 'object' ? cleanProps(o) : o]),
-      ) as PageNode['over']
+      out.over = isRecord(n.over)
+        ? (Object.fromEntries(
+            Object.entries(n.over).flatMap(([bp, o]) => (isRecord(o) ? [[bp, cleanProps(o)]] : [])),
+          ) as PageNode['over'])
+        : undefined
     if (n.children) out.children = cleanNodes(n.children)
     return out
   })
@@ -1999,7 +2264,7 @@ const TAGS: Record<string, string> = { display: 'h1', h1: 'h1', h2: 'h2', h3: 'h
 
 /** The HTML element of a text: its own choice, else the one its style suggests. */
 export function textTag(p: Pick<NodeProps, 'tag' | 'style' | 'text' | 'runs'>): string {
-  const tag = p.tag ?? TAGS[p.style ?? 'body'] ?? 'p'
+  const tag = p.tag ?? ownEntry(TAGS, p.style ?? 'body') ?? 'p'
   // A separator (✦, —, •) is never a heading, whatever its size.
   const words = p.runs ? p.runs.map((r) => r.t).join('') : (p.text ?? '')
   return /^h/.test(tag) && (p.text !== undefined || p.runs) && !/[\p{L}\p{N}]/u.test(words) ? 'p' : tag
@@ -2014,7 +2279,8 @@ export function renderSections(
   theme: Theme = DEFAULT_THEME,
   options: RenderOptions = {},
 ): { html: string; css: string } {
-  sections = applyTextStyles(cleanNodes(sections), theme)
+  // The shared text styles are saved data too: cleaned together with the elements they apply to.
+  sections = cleanNodes(applyTextStyles(soundNodes(sections), theme))
   const site = options.site
   if (site) sections = sections.map((n) => bindSite(n, site))
   const limits = breakpointsOf(theme)
@@ -2486,10 +2752,10 @@ export function renderPage(sections: PageNode[], theme: Theme = DEFAULT_THEME, o
   if (!options.editor) html = siteLinks(sections, html, options)
   const data = [
     theme.smoothScroll ? ' data-mz-smooth' : '',
-    theme.cursor && theme.cursor !== 'default' ? ` data-mz-cursor="${theme.cursor}"` : '',
+    theme.cursor === 'dot' || theme.cursor === 'ring' ? ` data-mz-cursor="${theme.cursor}"` : '',
   ].join('')
   return {
-    html: `<div class="mz-page" style="${pageRootStyle(theme)}"${data}>${html}</div>`,
+    html: `<div class="mz-page" style="${esc(pageRootStyle(theme))}"${data}>${html}</div>`,
     css: options.editor ? css : css + transitionCss(theme),
   }
 }
@@ -2509,16 +2775,112 @@ export function transitionCss(theme: Theme): string {
 @media (prefers-reduced-motion:reduce){@view-transition{navigation:none}}`
 }
 
-/** Fills theme fields missing from stored data (older versions, partial edits). */
+/**
+ * Any color CSS knows, written with nothing else in it: the theme's colors go into styles and
+ * attributes on every page.
+ */
+const THEME_COLOR =
+  /^(#[0-9a-f]{3,8}|[a-z]{3,30}|(rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix)\([\w\s.,%/+#()-]{1,120}\))$/i
+const themeColor = (v: unknown, fallback: string) =>
+  typeof v === 'string' && THEME_COLOR.test(v.trim()) ? v.trim() : fallback
+
+const FONT_CATEGORIES = new Set(['serif', 'sans-serif', 'display', 'handwriting', 'monospace'])
+
+/**
+ * A theme as the site can use it: the fields missing from stored data (older versions, partial
+ * edits) filled in, and only values a theme can hold. It shapes every page, so nothing in it, whoever
+ * wrote it (a program with a token, an AI), may become markup or a rule of its own.
+ */
 export function normalizeTheme(value: unknown): Theme {
-  const t = (value && typeof value === 'object' ? value : {}) as Partial<Theme>
+  const t = (isRecord(value) ? value : {}) as Partial<Record<keyof Theme, unknown>>
+  const colors = isRecord(t.colors) ? t.colors : {}
+  const side = (name: 'light' | 'dark'): ThemeColors => {
+    const saved = isRecord(colors[name]) ? colors[name] : {}
+    return Object.fromEntries(
+      Object.entries(DEFAULT_THEME.colors[name]).map(([k, fallback]) => [k, themeColor(saved[k], fallback)]),
+    ) as unknown as ThemeColors
+  }
+  const family = (v: unknown, fallback: string) => {
+    const name =
+      typeof v === 'string'
+        ? v
+            .replace(/["'\\<>;{}&]/g, '')
+            .trim()
+            .slice(0, 80)
+        : ''
+    return name || fallback
+  }
+  const category = (v: unknown) => (typeof v === 'string' && FONT_CATEGORIES.has(v) ? v : undefined)
+  const list = (v: unknown) => (Array.isArray(v) ? v.filter(isRecord).slice(0, 200) : [])
+  const styleProps = (v: unknown) =>
+    isRecord(v)
+      ? cleanProps(
+          Object.fromEntries(TEXT_STYLE_KEYS.filter((k) => k in v).map((k) => [k, v[k]])) as Partial<NodeProps>,
+        )
+      : {}
+  const breakpoints = isRecord(t.breakpoints) ? t.breakpoints : null
   return {
-    ...DEFAULT_THEME,
-    ...t,
-    colors: {
-      light: { ...DEFAULT_THEME.colors.light, ...(t.colors?.light ?? {}) },
-      dark: { ...DEFAULT_THEME.colors.dark, ...(t.colors?.dark ?? {}) },
-    },
+    mode: t.mode === 'dark' ? 'dark' : 'light',
+    colors: { light: side('light'), dark: side('dark') },
+    display: family(t.display, DEFAULT_THEME.display),
+    body: family(t.body, DEFAULT_THEME.body),
+    ...(category(t.displayCategory) ? { displayCategory: category(t.displayCategory) } : {}),
+    ...(category(t.bodyCategory) ? { bodyCategory: category(t.bodyCategory) } : {}),
+    scale: clampNumber(t.scale ?? DEFAULT_THEME.scale, 0.25, 4, DEFAULT_THEME.scale),
+    btnRadius: clampNumber(t.btnRadius ?? DEFAULT_THEME.btnRadius, 0, 999, DEFAULT_THEME.btnRadius),
+    cardRadius: clampNumber(t.cardRadius ?? DEFAULT_THEME.cardRadius, 0, 999, DEFAULT_THEME.cardRadius),
+    ...(t.smoothScroll !== undefined ? { smoothScroll: t.smoothScroll === true } : {}),
+    ...(t.cursor === 'default' || t.cursor === 'dot' || t.cursor === 'ring' ? { cursor: t.cursor } : {}),
+    ...(t.transition === 'none' || t.transition === 'fade' || t.transition === 'slide'
+      ? { transition: t.transition }
+      : {}),
+    ...(t.textStyles !== undefined
+      ? {
+          textStyles: list(t.textStyles).flatMap((s): SharedTextStyle[] =>
+            typeof s.id === 'string'
+              ? [
+                  {
+                    id: s.id,
+                    name: asString(s.name) ?? '',
+                    props: styleProps(s.props),
+                    ...(isRecord(s.over)
+                      ? {
+                          over: {
+                            ...(isRecord(s.over.tablet) ? { tablet: styleProps(s.over.tablet) } : {}),
+                            ...(isRecord(s.over.mobile) ? { mobile: styleProps(s.over.mobile) } : {}),
+                          },
+                        }
+                      : {}),
+                  },
+                ]
+              : [],
+          ),
+        }
+      : {}),
+    ...(breakpoints
+      ? {
+          breakpoints: {
+            tablet: clampNumber(breakpoints.tablet, 600, 1600, BREAKPOINTS.tablet),
+            mobile: clampNumber(breakpoints.mobile, 320, 1560, BREAKPOINTS.mobile),
+          },
+        }
+      : {}),
+    ...(t.swatches !== undefined
+      ? {
+          swatches: list(t.swatches).flatMap((s): Swatch[] =>
+            typeof s.id === 'string' && /^[\w-]{1,80}$/.test(s.id)
+              ? [
+                  {
+                    id: s.id,
+                    name: asString(s.name) ?? '',
+                    light: themeColor(s.light, '#888888'),
+                    dark: themeColor(s.dark, '#888888'),
+                  },
+                ]
+              : [],
+          ),
+        }
+      : {}),
   }
 }
 

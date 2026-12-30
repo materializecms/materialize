@@ -68,6 +68,10 @@ const STATUSES = new Set(['publish', 'draft', 'private', 'pending', 'future'])
 
 // ---------- REST API ----------
 
+/** The most a site can send through the API: characters in all, and posts and pages together. */
+const READ_MAX = 400 * 1024 * 1024
+const ITEMS_MAX = 50_000
+
 /**
  * Reads a site through its REST API. `credentials` (user and application password, from the
  * WordPress profile) also brings drafts and private items. `limit` stops early, to try.
@@ -100,6 +104,9 @@ export async function readRest(base: string, fetcher: Fetcher, options: { limit?
   const endpoint = api
 
   const items: WpItem[] = []
+  // A broken server, or a hostile one, can answer with new pages forever.
+  const seen = new Set<string>()
+  let read = 0
   for (const kind of ['post', 'page'] as const) {
     const route = kind === 'post' ? '/wp/v2/posts' : '/wp/v2/pages'
     for (let page = 1; ; page++) {
@@ -114,11 +121,20 @@ export async function readRest(base: string, fetcher: Fetcher, options: { limit?
         throw new WordPressError(t('WordPress non dà accesso ai contenuti: controlla utente e password applicativa.'))
       if (res.status !== 200)
         throw new WordPressError(t('WordPress ha risposto {status} leggendo {route}', { status: res.status, route }))
+      read += res.text.length
+      if (read > READ_MAX || items.length > ITEMS_MAX)
+        throw new WordPressError(
+          t('Il sito ha troppi contenuti per leggerli in una volta: usa il file di esportazione, un tipo alla volta.'),
+        )
       const list = JSON.parse(res.text) as RestPost[]
-      for (const p of list) items.push(fromRest(p, kind))
+      const fresh = list.filter((p) => !seen.has(`${kind} ${p.id}`))
+      for (const p of fresh) {
+        seen.add(`${kind} ${p.id}`)
+        items.push(fromRest(p, kind))
+      }
       const pages = Number(res.headers.get('x-wp-totalpages') ?? 1)
       if (options.limit && items.filter((i) => i.kind === kind).length >= options.limit) break
-      if (page >= pages || !list.length) break
+      if (page >= pages || !fresh.length) break
     }
   }
   const limited = options.limit
@@ -251,13 +267,30 @@ export function readWxr(xml: string): WpSite {
  * the words and images inside them stay. Unknown wrappers too: they show nothing on their own.
  */
 export function withoutShortcodes(html: string): string {
-  return html
-    .replace(/<!--\s*\/?wp:[\s\S]*?-->/g, '')
-    .replace(/\[\/?[a-z][\w-]*(?:\s[^\]]*)?\]/gi, '')
-    .replace(/\n{3,}/g, '\n\n')
-    .split(/\n\s*\n/)
-    .map((block) => (/^\s*</.test(block) ? block : `<p>${block.trim().replace(/\n/g, '<br>')}</p>`))
-    .join('\n')
+  return (
+    withoutBlockMarks(html)
+      // Stops at the next bracket: looking further, a long row of open ones would take forever.
+      .replace(/\[\/?[a-z][\w-]*(?:\s[^[\]]*)?\]/gi, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .split(/\n\s*\n/)
+      .map((block) => (/^\s*</.test(block) ? block : `<p>${block.trim().replace(/\n/g, '<br>')}</p>`))
+      .join('\n')
+  )
+}
+
+/** Takes out the marks of the block editor ("<!-- wp:paragraph -->"), reading the text once. */
+function withoutBlockMarks(html: string): string {
+  let out = ''
+  let at = 0
+  for (;;) {
+    const start = html.indexOf('<!--', at)
+    const end = start < 0 ? -1 : html.indexOf('-->', start + 4)
+    // One that never closes: none after it does either.
+    if (end < 0) return out + html.slice(at)
+    const mark = /^\s*\/?wp:/.test(html.slice(start + 4, end))
+    out += html.slice(at, mark ? start : end + 3)
+    at = end + 3
+  }
 }
 
 // ---------- a published page, when the API gives no content ----------

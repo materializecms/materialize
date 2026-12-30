@@ -138,6 +138,47 @@ describe('people', () => {
     expect((await admin('GET', '/api/auth/me')).status).toBe(200)
   })
 
+  it('a new password or a new email leaves no way in made before', async () => {
+    const { marco, id } = await addEditor()
+    const link = async () => tokenOf((await admin('POST', `/api/users/${id}/reset`)).body.link)
+    const works = async (token: string) => (await client()('GET', `/api/invites/${token}`)).status === 200
+    const { token } = (await marco('POST', '/api/tokens', { name: 'Script' })).body
+    const withToken = async () =>
+      (await app.request('/api/schema', { headers: { authorization: `Bearer ${token}` } })).status
+
+    const first = await link()
+    await marco('POST', '/api/auth/email', { email: 'marco@example.org', password: 'password-di-marco' })
+    expect(await works(first)).toBe(false)
+    const second = await link()
+    expect(await works(second)).toBe(true)
+    expect(await withToken()).toBe(200)
+    const changed = await marco('POST', '/api/auth/password', {
+      current: 'password-di-marco',
+      next: 'nuova-password-1',
+    })
+    expect(changed.body).toMatchObject({ ok: true, tokensRevoked: 1 })
+    expect(await works(second)).toBe(false)
+    expect(await withToken()).toBe(401)
+    expect((await marco('GET', '/api/auth/me')).status).toBe(200)
+  })
+
+  it('a link opened twice at the same moment works once', async () => {
+    const { id } = await addEditor()
+    const token = tokenOf((await admin('POST', `/api/users/${id}/reset`)).body.link)
+    const accept = (password: string) => client()('POST', `/api/invites/${token}/accept`, { password })
+    const answers = await Promise.all([accept('prima-password-1'), accept('seconda-password-2')])
+    expect(answers.map((a) => a.status).sort()).toEqual([200, 404])
+  })
+
+  it('the invitations of an administrator go with them', async () => {
+    const invite = (await admin('POST', '/api/users/invites', { email: 'b@example.com', role: 'admin' })).body
+    const other = client()
+    const joined = await other('POST', `/api/invites/${tokenOf(invite.link)}/accept`, { password: 'password-di-bea' })
+    const left = (await other('POST', '/api/users/invites', { email: 'c@example.com', role: 'admin' })).body
+    expect((await admin('DELETE', `/api/users/${joined.body.user.id}`)).status).toBe(204)
+    expect((await client()('GET', `/api/invites/${tokenOf(left.link)}`)).status).toBe(404)
+  })
+
   it('lets people change their own email, confirmed with the password', async () => {
     const { marco } = await addEditor()
     const wrong = await marco('POST', '/api/auth/email', { email: 'marco@example.org', password: 'sbagliata' })

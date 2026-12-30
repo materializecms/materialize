@@ -32,8 +32,8 @@ export const api: Record<string, string> = {
   'Troppi tentativi: riprova tra un minuto': 'Too many attempts: try again in a minute',
   'Troppi tentativi: riprova tra {n} minuti': 'Too many attempts: try again in {n} minutes',
   'Tentativi di accesso non riusciti': 'Failed sign-in attempts',
-  'Qualcuno ha provato {n} volte di fila a entrare nel pannello del sito con il tuo indirizzo, senza la password giusta. Per sicurezza gli accessi con il tuo indirizzo sono in pausa per qualche minuto.':
-    'Someone tried {n} times in a row to sign in to the site’s panel with your address, without the right password. To be safe, sign-ins with your address are paused for a few minutes.',
+  'Qualcuno ha provato {n} volte di fila a entrare nel pannello del sito con il tuo indirizzo, senza la password giusta. Per sicurezza, da dove sono partiti i tentativi ora bisogna aspettare prima di riprovare.':
+    'Someone tried {n} times in a row to sign in to the site’s panel with your address, without the right password. To be safe, whoever tried now has to wait before trying again.',
   'Se eri tu, aspetta e riprova. Se non eri tu, la tua password è ancora al sicuro: per più protezione attiva la verifica in due passaggi dal tuo profilo.':
     'If it was you, wait and try again. If it was not you, your password is still safe: for more protection, turn on two-step verification in your profile.',
   'Nuova password': 'New password',
@@ -271,9 +271,21 @@ export const api: Record<string, string> = {
   'L’archivio viene da Materialize {version}: aggiorna prima questo sito almeno a quella versione.':
     'The archive comes from Materialize {version}: first update this site to at least that version.',
   'Il database dentro l’archivio è rovinato.': 'The database inside the archive is damaged.',
+  'Il database da ripristinare è rovinato, o non è di Materialize.':
+    'The database to restore is damaged, or was not made by Materialize.',
+  'Il database è in uso da un altro programma: chiudilo e riprova.':
+    'Another program is using the database: close it and try again.',
+  'Il sito ha troppi contenuti per leggerli in una volta: usa il file di esportazione, un tipo alla volta.':
+    'The site has too much content to read at once: use the export file, one type at a time.',
   'L’archivio non contiene il database del sito.': 'The archive doesn’t contain the site’s database.',
   'Il caricamento si è interrotto: riprova.': 'The upload was interrupted: try again.',
   'Nessun file ricevuto': 'No file received',
-  'Il codice personalizzato e i destinatari dei moduli si cambiano dal pannello, non con un token':
-    'Custom code and form recipients are changed from the panel, not with a token',
+  'Il codice personalizzato e i destinatari dei moduli si cambiano a mano dal pannello, non con un token né con l’AI':
+    'Custom code and form recipients are changed by hand in the panel, not with a token or by the AI',
+  'Il messaggio non c’è più': 'The message is no longer there',
+  'Conferma la password per scaricare questo file': 'Confirm your password to download this file',
+  'Manca l’indirizzo del sito (MATERIALIZE_SITE_URL o site.url): chiedi a un amministratore di impostarlo':
+    'The site’s address is missing (MATERIALIZE_SITE_URL or site.url): ask an administrator to set it',
+  'Il componente “{name}” contiene una copia di se stesso: toglila per poterlo salvare':
+    'The component “{name}” contains a copy of itself: remove it to save',
 }

@@ -96,14 +96,14 @@ Le variabili d'ambiente per il sito (`ANTHROPIC_API_KEY`, `MATERIALIZE_SITE_URL`
 
 Al primo avvio il pannello guida l'installazione in tre passi: controlla il server (versione di Node, cartelle scrivibili, sito, HTTPS, aggiornamenti), chiede nome e lingua del sito, crea l'account amministratore, poi apre il pannello.
 
-In produzione (`materialize start`) l'installazione chiede il link che il server scrive all'avvio, `/admin/?installa=<codice>`: così un server appena messo online non può essere preso da chi lo trova per primo. Il codice resta lo stesso anche se il server si riavvia (è in `.materialize/install-code`) e sparisce a installazione finita. In sviluppo (`materialize dev`) non serve.
+In produzione (`materialize start`) l'installazione chiede il link che il server scrive all'avvio, `/admin/?installa=<codice>`: così un server appena messo online non può essere preso da chi lo trova per primo. Il codice resta lo stesso anche se il server si riavvia (è in `.materialize/install-code`) e sparisce a installazione finita. In sviluppo (`materialize dev`) non serve, a meno che `--host` apra il server alla rete.
 
 ### Aggiornamenti
 
 Con `materialize start`, il server gira sotto un piccolo supervisore che lo tiene acceso (lo riavvia se si ferma) e applica gli aggiornamenti. Ogni 6 ore il server controlla se c'è una versione nuova; gli amministratori la vedono in una pillola in alto a destra e nella Panoramica, e in **Impostazioni → Aggiornamenti** con le novità dal changelog, e la installa con un clic:
 
 1. backup del database e dei media;
-2. la nuova versione si scarica in `.materialize/updates/next`, mentre il sito resta online;
+2. la nuova versione si scarica in `.materialize/updates/next`, mentre il sito resta online, con Astro, Vite e gli altri pacchetti su cui si appoggia alle versioni più recenti ammesse dal sito;
 3. il server si riavvia sulla nuova versione, che deve partire e compilare il sito: se non ci riesce, torna da sola quella di prima;
 4. la versione precedente resta in `.materialize/updates/previous`, per tornarci con un clic.
 
@@ -334,14 +334,18 @@ npm run bump patch  # nuova versione per tutti i pacchetti (patch, minor, major 
 
 Il pannello si protegge da solo:
 - limiti agli accessi falliti;
-- verifica in due passaggi;
+- verifica in due passaggi e passkey;
+- di nuovo la password per scaricare i backup o cambiare il modo di entrare;
+- codice personalizzato e destinatari dei moduli solo a mano da un amministratore, mai con un token né con l'AI;
 - regole CSP;
 - registro delle attività;
-- in sviluppo (`materialize dev`) il server si raggiunge solo dal computer, a meno di `--host 0.0.0.0`; online (`materialize start`) l'installazione chiede il codice stampato all'avvio;
+- in sviluppo (`materialize dev`) il server si raggiunge solo dal computer, a meno di `--host 0.0.0.0`; ogni volta che lo raggiungono anche altri, l'installazione chiede il codice stampato all'avvio;
 - backup giornalieri del database e delle immagini, e un archivio completo da scaricare;
 - copia cifrata dei backup **fuori dal server**, ogni notte, su uno spazio S3 compatibile o in una cartella WebDAV (vedi sotto).
 
 HTTPS, proxy, Cloudflare e firewall spettano a chi mette online il sito: sono spiegati in [docs/sicurezza.md](docs/sicurezza.md). Lo stato del singolo sito si vede in Impostazioni → Sicurezza; i backup in Impostazioni → Backup e il registro in Impostazioni → Registro attività.
+
+Hai trovato una vulnerabilità? Non aprire una issue: [SECURITY.md](SECURITY.md) spiega come segnalarla in privato.
 
 ### Backup fuori dal server
 
@@ -381,7 +385,7 @@ git commit -am "Versione 0.1.1"
 git tag v0.1.1 && git push --follow-tags
 ```
 
-`bump` aggiorna la versione di tutti i pacchetti, delle dipendenze tra loro e del lockfile, e dà la data alle sezioni «Next version» e «Prossima versione» dei due changelog (si rifiuta se una è vuota). Il tag fa partire su GitHub il workflow **Release**: gli stessi controlli di ogni modifica, poi `npm run release` (pannello e pacchetti compilati in `.release/`), `npm run smoke` (un sito nuovo creato da quei pacchetti deve installarsi, compilarsi e avviarsi), la pubblicazione su npm con la provenienza firmata e una release su GitHub con le note del changelog, infine l'immagine Docker su `ghcr.io`.
+`bump` aggiorna la versione di tutti i pacchetti, delle dipendenze tra loro e del lockfile, e dà la data alle sezioni «Next version» e «Prossima versione» dei due changelog (si rifiuta se una è vuota). Il tag fa partire su GitHub il workflow **Release**: le vulnerabilità note in quello che i siti installano, gli stessi controlli di ogni modifica, poi `npm run release` (pannello e pacchetti compilati in `.release/`), `npm run smoke` (un sito nuovo creato da quei pacchetti deve installarsi, compilarsi e avviarsi), la pubblicazione su npm con la provenienza firmata e una release su GitHub con le note del changelog, infine l'immagine Docker su `ghcr.io`. Solo il primo lavoro esegue codice scritto da altri, e non può pubblicare; quello che pubblica non installa niente e manda i pacchetti preparati dal primo. Le azioni sono fissate a un commit. Il workflow **Docker image** ricostruisce l'immagine ogni settimana, con le correzioni di sicurezza di Node.js e Debian.
 
 La pubblicazione su npm non usa token: ogni pacchetto, nelle sue impostazioni su npmjs.com (**Trusted Publisher**), si fida solo del workflow `release.yml` di `materializecms/materialize` nell'ambiente `npm`. Prima di pubblicare, l'ambiente aspetta l'approvazione di un responsabile su GitHub (**Actions → Release → Review deployments**). Un pacchetto nuovo va prima pubblicato una volta a mano, poi gli si aggiunge il Trusted Publisher. Se un rilascio si ferma a metà, **Actions → Release → Run workflow** con il tag lo riprende: quello che è già su npm viene saltato.
 

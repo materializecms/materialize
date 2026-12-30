@@ -20,7 +20,19 @@ Gli aggiornamenti non toccano mai i contenuti né i file del sito (layout, blocc
 
 ### Aggiornare il sistema del VPS
 
-Gli aggiornamenti di sicurezza di Debian o Ubuntu si installano da soli: l'installazione li ha attivati. Gli aggiornamenti più grandi del sistema restano da fare a te, ogni tanto.
+Gli aggiornamenti di sicurezza di Debian o Ubuntu si installano da soli, e così le nuove versioni di Node.js e Caddy: l'installazione li ha attivati. Quando cambia Node.js il sito si riavvia da solo, in pochi secondi. Gli aggiornamenti più grandi del sistema restano da fare a te, ogni tanto.
+
+> Su un VPS installato prima della versione 0.11, Node.js e Caddy restano come sono. Rilancia una volta il comando di installazione per attivare i loro aggiornamenti: il sito non viene toccato.
+
+### Aggiornare Docker
+
+Gli aggiornamenti dal pannello cambiano Materialize, non l'immagine che ha intorno (Node.js, Debian) né Caddy. L'immagine viene ricostruita ogni settimana con le loro correzioni di sicurezza. Ogni tanto, nella cartella con `compose.yaml` e `.env`:
+
+```bash
+docker compose pull && docker compose up -d
+```
+
+Il sito riparte dal volume, con la versione che aveva.
 
 ## Backup
 
@@ -28,7 +40,7 @@ In **Impostazioni → Backup**:
 
 - **Backup automatici ogni giorno** del database, con **Quante copie tenere**;
 - una copia di tutte le immagini caricate, che non perde i file eliminati per almeno 30 giorni;
-- **Scarica tutto**: un unico archivio `.tar.gz` con database, media e caratteri, da tenere sul tuo computer;
+- **Scarica tutto**: un unico archivio `.tar.gz` con database, media e caratteri, da tenere sul tuo computer. Chiede la tua password, come lo scaricamento di un singolo backup: dentro ci sono i messaggi dei visitatori, gli account e le chiavi dei servizi collegati;
 - **Copia fuori dal server**: la protezione vera, vedi sotto.
 
 Prima di ogni aggiornamento Materialize fa comunque un backup in più.
@@ -100,6 +112,6 @@ Il file può essere un backup del database (`content-….db`, nella cartella `.m
 Se il server è perso, installa Materialize su un server nuovo, poi:
 
 1. **Scarica** la cartella dei backup dallo spazio esterno: dalla console del servizio, dal client di Nextcloud, oppure con [rclone](https://rclone.org).
-2. **Decifrala**, nella cartella del sito: `npx materialize decrypt <cartella scaricata> --key mzk1-…`. I file decifrati compaiono accanto a quelli cifrati, e il comando dice quale database rimettere.
+2. **Decifrala**, nella cartella del sito: `npx materialize decrypt <cartella scaricata> --key mzk1-…`. I file decifrati compaiono accanto a quelli cifrati, e il comando dice quale database rimettere. Non rinominare i file prima: ogni copia è legata al suo nome, e una con un altro nome viene rifiutata. Le copie fatte dalla versione 0.11 in poi si decifrano solo con quella versione o una più recente.
 3. **Rimetti il database** con `npx materialize restore …/database/content-….db`, a server fermo.
 4. **Copia** le cartelle `media` e `fonts` decifrate dentro `.materialize/` del sito.

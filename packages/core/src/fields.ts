@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { type Label, labelText } from './lang.ts'
-import type { PageNode } from './page.ts'
+import { type PageNode, soundNode } from './page.ts'
 import { SLUG_PATTERN } from './slug.ts'
 import { ANCHOR_PATTERN, BLOCK_STYLE, type BlockStyle } from './style.ts'
 import { t } from './t.ts'
@@ -405,7 +405,8 @@ const pageNodeSchema: z.ZodType<PageNode> = z.lazy(() =>
       name: z.string().max(120).optional(),
       children: z.array(pageNodeSchema).optional(),
     })
-    .loose(),
+    .loose()
+    .transform((n) => soundNode(n as PageNode)),
 ) as unknown as z.ZodType<PageNode>
 
 /**

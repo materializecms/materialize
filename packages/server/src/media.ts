@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { availableParallelism } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import { slugify } from '@materializecms/core'
@@ -13,6 +14,11 @@ const FORMATS = { jpeg: 'jpg', png: 'png', webp: 'webp', gif: 'gif', heif: 'avif
 type SourceFormat = keyof typeof FORMATS
 
 export const MAX_UPLOAD = 25 * 1024 * 1024
+/** Larger than any camera's picture: a small file can declare a huge one, which would fill the memory. */
+const MAX_PIXELS = 120_000_000
+/** Resized copies made at once, and how many may wait: each takes a processor for seconds. */
+const RENDERS = Math.max(1, Math.min(2, availableParallelism() - 1))
+const RENDER_QUEUE = 200
 /** Widths served to the site; requests snap to the nearest one so the cache stays small. */
 export const WIDTHS = [320, 640, 960, 1280, 1600, 1920, 2560]
 export const OUTPUTS = { avif: 'image/avif', webp: 'image/webp', jpg: 'image/jpeg', png: 'image/png' } as const
@@ -40,6 +46,20 @@ export const mediaUrl = (asset: Pick<MediaAsset, 'key'>) => `/media/${asset.key}
 export function createMediaFiles(dir: string) {
   const root = resolve(dir)
   const pending = new Map<string, Promise<string>>()
+  let rendering = 0
+  const waiting: (() => void)[] = []
+  /** One at a time, or almost: a page full of new pictures must not stop the rest of the site. */
+  const inTurn = async <T>(job: () => Promise<T>): Promise<T> => {
+    if (rendering >= RENDERS) await new Promise<void>((next) => waiting.push(next))
+    else rendering++
+    try {
+      return await job()
+    } finally {
+      const next = waiting.shift()
+      if (next) next()
+      else rendering--
+    }
+  }
 
   return {
     /**
@@ -58,6 +78,7 @@ export function createMediaFiles(dir: string) {
       let meta: Metadata
       try {
         meta = await sharp(input, { animated: true }).metadata()
+        if ((meta.width ?? 0) * (meta.pageHeight ?? meta.height ?? 0) > MAX_PIXELS) throw new Error('too large')
       } catch {
         throw new MediaError(t('Il file non è un’immagine leggibile né un modello 3D (.glb)'))
       }
@@ -68,9 +89,19 @@ export function createMediaFiles(dir: string) {
       let width = meta.width
       let height = meta.autoOrient?.height ?? meta.height
       if (format === 'jpeg' || format === 'png' || format === 'webp') {
-        const { data, info } = await sharp(input)
+        const { data, info } = await sharp(input, { limitInputPixels: MAX_PIXELS })
           .rotate()
           .toFormat(format, format === 'png' ? { compressionLevel: 9 } : { quality: 90 })
+          .toBuffer({ resolveWithObject: true })
+        output = data
+        width = info.width
+        height = info.height
+      }
+      // An AVIF is stored as it is (saving it again costs quality), unless it says where it was taken.
+      if (format === 'heif' && (meta.exif || meta.xmp || meta.iptc)) {
+        const { data, info } = await sharp(input, { limitInputPixels: MAX_PIXELS })
+          .rotate()
+          .avif({ quality: 80, effort: 4 })
           .toBuffer({ resolveWithObject: true })
         output = data
         width = info.width
@@ -102,7 +133,10 @@ export function createMediaFiles(dir: string) {
       if (!(await stat(path).catch(() => null))) {
         let job = pending.get(path)
         if (!job) {
-          job = render(original, path, width, variant.format).finally(() => pending.delete(path))
+          // Too many already waiting: the picture as it was uploaded, this time. Heavier, but there.
+          if (waiting.length >= RENDER_QUEUE)
+            return { path: original, type: TYPES[key.split('.').pop() as string] as string, temporary: true }
+          job = inTurn(() => render(original, path, width, variant.format)).finally(() => pending.delete(path))
           pending.set(path, job)
         }
         await job
@@ -114,7 +148,7 @@ export function createMediaFiles(dir: string) {
 
 async function render(source: string, target: string, width: number, format: Output): Promise<string> {
   await mkdir(join(target, '..'), { recursive: true })
-  const image = sharp(await readFile(source))
+  const image = sharp(await readFile(source), { limitInputPixels: MAX_PIXELS })
     .rotate()
     .resize({ width, withoutEnlargement: true })
   const encoded =
@@ -132,8 +166,24 @@ async function render(source: string, target: string, width: number, format: Out
   return target
 }
 
+/**
+ * A file as the body of an answer, opened when someone starts reading it: a request for the headers
+ * alone (HEAD) never reads the body, and a file opened for it would stay open forever.
+ */
 export function fileBody(path: string): ReadableStream {
-  return Readable.toWeb(createReadStream(path)) as ReadableStream
+  let reader: ReadableStreamDefaultReader | null = null
+  return new ReadableStream(
+    {
+      async pull(controller) {
+        reader ??= (Readable.toWeb(createReadStream(path)) as ReadableStream).getReader()
+        const { done, value } = await reader.read()
+        if (done) controller.close()
+        else controller.enqueue(value)
+      },
+      cancel: (reason) => reader?.cancel(reason),
+    },
+    { highWaterMark: 0 },
+  )
 }
 
 export type MediaFiles = ReturnType<typeof createMediaFiles>

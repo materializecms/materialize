@@ -1,10 +1,13 @@
-# Weekly pull requests for outdated dependencies; security fixes arrive as soon as they exist.
+# Weekly pull requests for outdated dependencies, once a version has been out for a week: one
+# published with something bad inside is usually found sooner. Security fixes do not wait.
 version: 2
 updates:
   - package-ecosystem: npm
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       minor-and-patch:
         update-types: [minor, patch]
@@ -12,3 +15,5 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7

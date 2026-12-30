@@ -248,6 +248,39 @@ install_updates() {
   fi
   [ -f /etc/apt/apt.conf.d/20auto-upgrades ] ||
     printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' >/etc/apt/apt.conf.d/20auto-upgrades
+  # Node.js and Caddy come from their own archives, which the system would leave out.
+  cat >/etc/apt/apt.conf.d/52materialize-upgrades <<'EOF'
+// Scritto da install.sh di Materialize: anche Node.js e Caddy si aggiornano da soli.
+Unattended-Upgrade::Origins-Pattern {
+  "site=deb.nodesource.com";
+  "site=dl.cloudsmith.io";
+};
+EOF
+  # Caddy restarts by itself after an update; the site has to be restarted on the new Node.js.
+  cat >/etc/systemd/system/materialize-node.path <<'EOF'
+# Scritto da install.sh di Materialize: riavvia il sito quando Node.js viene aggiornato.
+[Unit]
+Description=Materialize: aggiornamenti di Node.js
+
+[Path]
+PathChanged=/usr/bin/node
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  cat >/etc/systemd/system/materialize-node.service <<'EOF'
+# Scritto da install.sh di Materialize: riavvia il sito quando Node.js viene aggiornato.
+[Unit]
+Description=Materialize: riavvio con il nuovo Node.js
+
+[Service]
+Type=oneshot
+# The package is still being put in place.
+ExecStartPre=/bin/sleep 60
+ExecStart=/bin/systemctl try-restart materialize.service
+EOF
+  systemctl daemon-reload
+  quiet systemctl enable --now materialize-node.path
 }
 
 create_user() {
@@ -256,7 +289,11 @@ create_user() {
   install -d -o "$USER_NAME" -g "$USER_NAME" -m 0750 "$HOME_DIR"
 }
 
+# Whatever is in the site's folder belongs to the site, and could have been changed by whoever broke
+# into it: here it is read, run and written only as the site's own user, never as root.
 create_site() {
+  # A link in place of the folder would lead root somewhere else.
+  [ ! -L "$DIR" ] || die "$DIR è un collegamento: indica la cartella vera con --dir."
   if [ -f "$DIR/materialize.config.ts" ] || [ -f "$DIR/materialize.config.js" ]; then
     ok "Il sito c’è già in $DIR: lo lascio com’è"
   else
@@ -265,15 +302,14 @@ create_site() {
     (cd "$DIR" && as_site npx --yes "create-materialize@$VERSION" . --no-install >>"$LOG" 2>&1)
     # The updates from the panel use the same registry.
     if [ -n "$REGISTRY" ]; then
-      echo "registry=$REGISTRY" >"$DIR/.npmrc"
-      chown "$USER_NAME:" "$DIR/.npmrc"
+      echo "registry=$REGISTRY" | as_site tee "$DIR/.npmrc" >/dev/null
     fi
   fi
   if [ ! -x "$DIR/node_modules/.bin/materialize" ]; then
     step 'Scarico i pacchetti del sito (qualche minuto)'
     (cd "$DIR" && as_site npm install --no-audit --no-fund >>"$LOG" 2>&1)
   fi
-  ok "Materialize $(node -p "require('$DIR/node_modules/@materializecms/cli/package.json').version")"
+  ok "Materialize $(as_site sed -n 's/^ *"version": *"\([0-9A-Za-z.-]*\)".*/\1/p' "$DIR/node_modules/@materializecms/cli/package.json" | head -n 1)"
 }
 
 write_service() {
@@ -416,7 +452,7 @@ finish() {
     note "(anche nel firewall del fornitore). Per vedere cosa succede: journalctl -u caddy -f"
   fi
   local code
-  code=$(cat "$DIR/.materialize/install-code" 2>/dev/null || true)
+  code=$(as_site cat "$DIR/.materialize/install-code" 2>/dev/null | head -c 64 | tr -cd 'A-Za-z0-9_-' || true)
   echo
   if [ -n "$code" ]; then
     printf '  %sManca un passo:%s apri questo link e crea il tuo account.\n\n' "$B" "$N"

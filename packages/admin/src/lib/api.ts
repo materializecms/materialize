@@ -756,7 +756,8 @@ export const api = {
   forgot: (email: string) => request<{ ok: true; mail: boolean }>('POST', '/auth/forgot', { email }),
   me: () => request<{ user: User; needsTwoFactor?: boolean; passkeysAvailable?: boolean }>('GET', '/auth/me'),
   security: () => request<AccountSecurity>('GET', '/auth/security'),
-  setupTwoFactor: () => request<{ secret: string; uri: string }>('POST', '/auth/2fa/setup'),
+  setupTwoFactor: (password: string) =>
+    request<{ secret: string; uri: string }>('POST', '/auth/2fa/setup', { password }),
   enableTwoFactor: (code: string) => request<{ recoveryCodes: string[] }>('POST', '/auth/2fa/enable', { code }),
   disableTwoFactor: (password: string) => request<{ ok: true }>('POST', '/auth/2fa/disable', { password }),
   newRecoveryCodes: (password: string) =>
@@ -765,7 +766,8 @@ export const api = {
     request<PasskeyStart<PasskeyCreationJSON>>('POST', '/auth/passkeys/options', { password }),
   addPasskey: (input: { ticket: string; response: unknown; name?: string }) =>
     request<{ passkey: Passkey }>('POST', '/auth/passkeys', input),
-  removePasskey: (id: string) => request<void>('DELETE', `/auth/passkeys/${encodeURIComponent(id)}`),
+  removePasskey: (id: string, password: string) =>
+    request<void>('DELETE', `/auth/passkeys/${encodeURIComponent(id)}`, { password }),
   passkeySignInOptions: () => request<PasskeyStart<PasskeyRequestJSON>>('POST', '/auth/passkey/options'),
   passkeySignIn: (input: { ticket: string; response: unknown }) =>
     request<{ user: User }>('POST', '/auth/passkey', input),
@@ -817,6 +819,8 @@ export const api = {
   testOffsite: (input: OffsiteForm) =>
     request<{ ok: boolean; message?: string }>('POST', '/backups/offsite/test', input),
   runOffsite: () => request<OffsiteState>('POST', '/backups/offsite/run'),
+  /** Opens one download of a backup or of the archive, for two minutes. */
+  backupTicket: (password: string) => request<{ ticket: string }>('POST', '/backups/ticket', { password }),
   offsiteKey: (password: string) => request<{ recoveryKey: string }>('POST', '/backups/offsite/key', { password }),
   createBackup: () => request<{ backup: BackupFile }>('POST', '/backups'),
   removeBackup: (name: string) => request<{ ok: true }>('DELETE', `/backups/${encodeURIComponent(name)}`),
@@ -1057,7 +1061,8 @@ export const api = {
   updateMe: (input: { name?: string; locale?: 'it' | 'en' | null }) =>
     request<{ user: User }>('PATCH', '/auth/me', input),
   changeEmail: (input: { email: string; password: string }) => request<{ user: User }>('POST', '/auth/email', input),
-  changePassword: (input: { current: string; next: string }) => request<{ ok: true }>('POST', '/auth/password', input),
+  changePassword: (input: { current: string; next: string }) =>
+    request<{ ok: true; tokensRevoked: number }>('POST', '/auth/password', input),
   media: (params: { search?: string; limit?: number; offset?: number }) =>
     request<{ items: MediaAsset[]; total: number }>('GET', `/media${q(params)}`),
   mediaItem: (id: string) => request<MediaAsset>('GET', `/media/${id}`),

@@ -1,6 +1,6 @@
 {
   "name": "@materializecms/astro",
-  "version": "0.10.1",
+  "version": "0.11.0",
   "description": "Materialize's Astro integration: the site from published content, and draft previews on the canvas.",
   "type": "module",
   "license": "MIT",
@@ -19,10 +19,10 @@
     "./virtual": "./src/virtual.d.ts"
   },
   "dependencies": {
-    "@materializecms/core": "0.10.1",
-    "@materializecms/db": "0.10.1"
+    "@materializecms/core": "0.11.0",
+    "@materializecms/db": "0.11.0"
   },
   "peerDependencies": {
-    "astro": "^7.0.0"
+    "astro": "^7.4.13"
   }
 }

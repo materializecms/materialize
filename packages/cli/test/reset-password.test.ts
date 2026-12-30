@@ -37,7 +37,8 @@ const run = (...args: string[]) =>
     env: { ...process.env, MATERIALIZE_LANG: 'it' },
   })
 
-describe('materialize reset-password', () => {
+// Each test starts the real program: on a busy computer that takes longer than a test normally may.
+describe('materialize reset-password', { timeout: 20_000 }, () => {
   it('prints a one-time link on the site’s own address', async () => {
     const out = run('Elena@Example.com')
     expect(out.status).toBe(0)

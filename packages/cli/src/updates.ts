@@ -44,6 +44,40 @@ function npm(args: string[], cwd: string, timeout = 600_000): Promise<string> {
 const readJson = async <T>(file: string): Promise<T | null> =>
   JSON.parse(await readFile(file, 'utf8').catch(() => 'null')) as T | null
 
+export interface Lockfile {
+  packages?: Record<
+    string,
+    {
+      dependencies?: Record<string, string>
+      optionalDependencies?: Record<string, string>
+      peerDependencies?: Record<string, string>
+    }
+  >
+}
+
+/**
+ * The packages Materialize and Astro stand on, by name, from a site's lockfile. What the site asks for
+ * by itself (a slider, an integration) is left out: its owner decides when that changes.
+ */
+export function foundations(lock: Lockfile): string[] {
+  const all = new Map<string, Set<string>>()
+  for (const [path, pkg] of Object.entries(lock.packages ?? {})) {
+    if (!path) continue
+    const name = path.slice(path.lastIndexOf('node_modules/') + 'node_modules/'.length)
+    const needs = all.get(name) ?? new Set()
+    for (const list of [pkg.dependencies, pkg.optionalDependencies, pkg.peerDependencies])
+      for (const dep of Object.keys(list ?? {})) needs.add(dep)
+    all.set(name, needs)
+  }
+  const own = Object.keys(lock.packages?.['']?.dependencies ?? {})
+  const base = (name: string) => name === 'astro' || name === '@astrojs/node' || name.startsWith('@materializecms/')
+  const found = new Set(own.filter((name) => base(name) && all.has(name)))
+  for (const name of found)
+    for (const dep of all.get(name) ?? []) if (all.has(dep) && (base(dep) || !own.includes(dep))) found.add(dep)
+  // Materialize's own were just installed, at the exact version chosen.
+  return [...found].filter((name) => !name.startsWith('@materializecms/')).sort()
+}
+
 /**
  * Updates for a site run by `materialize start`: the new version is installed in
  * .materialize/updates/next while the site keeps running; then the server exits and the
@@ -174,6 +208,11 @@ export function createUpdates(options: {
           for (const name of ['package-lock.json', '.npmrc'])
             if (existsSync(join(site, name))) await copyFile(join(site, name), join(next, name))
           await npm(['install', '--no-audit', '--no-fund'], next)
+          // The lockfile keeps Astro, Vite and everything under them at the versions of the day the site
+          // was made, security fixes left out: they move to the newest the site's own ranges allow.
+          const lock = await readJson<Lockfile>(join(next, 'package-lock.json'))
+          const behind = lock ? foundations(lock) : []
+          if (behind.length) await npm(['update', '--no-audit', '--no-fund', ...behind], next)
 
           job = { state: 'working', step: t('Controllo la nuova versione') }
           const installed = await readJson<{ version: string }>(join(next, 'node_modules', CLI, 'package.json'))

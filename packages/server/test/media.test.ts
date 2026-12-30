@@ -1,3 +1,4 @@
+import { readdirSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -84,6 +85,41 @@ describe('media library', () => {
     expect(meta.width).toBe(640)
     expect((await app.request(`${body.url}@640.exe`)).status).toBe(404)
     expect((await app.request('/media/..%2Fcontent.db')).status).toBe(404)
+  })
+
+  it('opens no file for a request of the headers alone', async () => {
+    const { body } = await upload('facciata.jpg', await photo())
+    const open = () => readdirSync('/dev/fd').length
+    const before = open()
+    for (let i = 0; i < 40; i++) expect((await app.request(body.url, { method: 'HEAD' })).status).toBe(200)
+    await new Promise((r) => setTimeout(r, 100))
+    expect(open() - before).toBeLessThan(10)
+    expect((await (await app.request(body.url)).arrayBuffer()).byteLength).toBeGreaterThan(100)
+  })
+
+  it('makes the copies of a picture a few at a time, and all of them', async () => {
+    const { body } = await upload('facciata.jpg', await photo())
+    const sizes = [320, 640, 960, 1280].flatMap((w) => ['webp', 'jpg'].map((f) => `${body.url}@${w}.${f}`))
+    const answers = await Promise.all(sizes.map(async (url) => (await app.request(url)).status))
+    expect(answers).toEqual(sizes.map(() => 200))
+  })
+
+  it('refuses a small file that declares a huge picture', async () => {
+    const huge = await sharp({ create: { width: 16000, height: 8000, channels: 3, background: '#fff' } })
+      .png({ compressionLevel: 9 })
+      .toBuffer()
+    expect((await upload('enorme.png', huge, 'image/png')).status).toBe(422)
+  })
+
+  it('leaves no metadata in an AVIF either', async () => {
+    const avif = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#b08d57' } })
+      .avif()
+      .withMetadata({ exif: { IFD0: { Copyright: 'Camera Studio' } } })
+      .toBuffer()
+    expect((await sharp(avif).metadata()).exif).toBeDefined()
+    const { body } = await upload('foto.avif', avif, 'image/avif')
+    const file = await app.request(body.url)
+    expect((await sharp(Buffer.from(await file.arrayBuffer())).metadata()).exif).toBeUndefined()
   })
 
   it('rejects files that are not images, whatever their name says', async () => {
