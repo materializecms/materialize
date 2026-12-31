@@ -65,9 +65,7 @@ export interface AiImage {
 
 /** Progress of an assistant turn, sent to the panel as it happens. */
 export type AiEvent =
-  | { type: 'status'; text: string }
-  | { type: 'tool'; name: string; title: string }
-  | { type: 'text'; text: string }
+  { type: 'status'; text: string } | { type: 'tool'; name: string; title: string } | { type: 'text'; text: string }
 
 /** One conversation, kept by the server between turns in the provider's own format. */
 export interface Conversation {
@@ -326,9 +324,7 @@ function schemaOf(t: SiteTool): Record<string, unknown> {
 // ---------- OpenAI-compatible ----------
 
 type OpenAiMessage =
-  | { role: 'system' | 'user'; content: unknown }
-  | { role: 'tool'; tool_call_id: string; content: string }
-  | OpenAiReply
+  { role: 'system' | 'user'; content: unknown } | { role: 'tool'; tool_call_id: string; content: string } | OpenAiReply
 interface OpenAiReply {
   role: 'assistant'
   content: string | null

@@ -22,16 +22,7 @@ import {
 
 /** What of a WordPress item a field can take. */
 export type WpSource =
-  | 'title'
-  | 'slug'
-  | 'content'
-  | 'excerpt'
-  | 'date'
-  | 'featured'
-  | 'categories'
-  | 'tags'
-  | 'author'
-  | 'seo'
+  'title' | 'slug' | 'content' | 'excerpt' | 'date' | 'featured' | 'categories' | 'tags' | 'author' | 'seo'
 
 export interface ImportTarget {
   collection: string

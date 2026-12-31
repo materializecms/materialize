@@ -21,16 +21,7 @@ import { t, tn } from '../lib/i18n.ts'
 import { DRAG_ELEMENT, DRAG_SECTION } from './Canvas.tsx'
 
 export type ElementKind =
-  | 'frame'
-  | 'text'
-  | 'image'
-  | 'button'
-  | 'video'
-  | 'embed'
-  | 'scene'
-  | 'icon'
-  | 'input'
-  | 'langs'
+  'frame' | 'text' | 'image' | 'button' | 'video' | 'embed' | 'scene' | 'icon' | 'input' | 'langs'
 
 const elements = (): { kind: ElementKind; label: string; key: string; icon: React.ReactNode }[] => [
   { kind: 'frame', label: t('Contenitore'), key: 'F', icon: <Rows3 /> },

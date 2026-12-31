@@ -3,6 +3,7 @@
 # Putting Materialize online securely
 
 Materialize protects the panel on its own:
+
 - limits on failed sign-ins, per email and per address;
 - two-step verification and passkeys;
 - browser security rules (CSP) on the panel;

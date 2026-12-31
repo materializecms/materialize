@@ -4,6 +4,8 @@ Every version, newest first. Upcoming changes go under «Next version»: `npm ru
 
 ## Next version
 
+- **Libraries updated.** 33 packages move to their latest version, among them the text editor, the 3D engine, the image tool and the icon sets, with over a thousand new icons. Pages keep their look; only the «Send» icon has a new drawing.
+
 ## 0.11.0 — 2026-12-30
 
 - **Good to know if you update.** Changing your password now revokes your access tokens: create new ones for the programs that use them. Downloading a backup or the full archive, turning on two-step verification and removing a passkey ask for your password. An access token, or the AI, can no longer send a newsletter: do it from the panel. Newsletters need the site's address on the server (`MATERIALIZE_SITE_URL` or `site.url`). Off-server copies made from this version on can only be decrypted with this version or a later one. Earlier copies are still read. On a VPS, run the installation command again once: from then on Node.js and Caddy update by themselves too. The site isn't touched. With Cloudflare in front of Caddy, `MATERIALIZE_TRUST_PROXY=2` isn't enough: Caddy needs Cloudflare's addresses. The security guide says how. The new `compose.yaml` has a line for them and needs Docker Compose 2.23.1 or later; the one you have keeps working.

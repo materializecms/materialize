@@ -3,6 +3,7 @@
 # Mettere online Materialize in sicurezza
 
 Materialize protegge da solo il pannello:
+
 - limiti agli accessi falliti, per email e per indirizzo;
 - verifica in due passaggi e passkey;
 - regole di sicurezza del browser (CSP) sul pannello;

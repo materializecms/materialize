@@ -62,7 +62,8 @@ async function enable(who: ReturnType<typeof client>, password = PASSWORD) {
   return { secret: body.secret as string, codes: done.body.recoveryCodes as string[] }
 }
 
-describe('sign-in limits', () => {
+// Passwords are slow to hash on purpose, and these tests check hundreds of them.
+describe('sign-in limits', { timeout: 30_000 }, () => {
   it('pause an email after repeated failures, also for unknown emails', async () => {
     const someone = client('10.0.0.2')
     for (let i = 0; i < 5; i++) expect((await login(someone, 'sbagliata')).status).toBe(401)

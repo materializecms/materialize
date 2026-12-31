@@ -85,6 +85,7 @@ docker logs materialize
 ```
 
 **The `/site` volume:**
+
 - holds the whole site, from packages to content;
 - updates are installed from the panel and stay in the volume;
 - if you recreate the container, even from an older image, the site starts again from the version it had;
@@ -333,6 +334,7 @@ npm run bump patch  # new version for all packages (patch, minor, major or 1.2.3
 ## Security
 
 The panel protects itself:
+
 - limits on failed sign-ins;
 - two-step verification and passkeys;
 - your password again to download backups or change how you sign in;
@@ -350,10 +352,12 @@ Found a vulnerability? Don't open an issue: [SECURITY.md](SECURITY.md) explains 
 ### Off-server backups
 
 In Settings → Backups, **Off-server copy** sends the backups every night to:
+
 - **S3-compatible storage**: Amazon S3, Cloudflare R2, Backblaze B2, Hetzner Object Storage, Scaleway, OVH, Wasabi, DigitalOcean Spaces, MinIO…
 - **WebDAV**: Nextcloud, ownCloud, Synology and QNAP NAS, pCloud, kDrive…
 
 **What gets copied:**
+
 - every night, the latest copy of the database;
 - media and fonts not yet sent: uploaded files never change, so they go out only once.
 
@@ -362,6 +366,7 @@ On the external storage, media are only ever added. Database copies beyond the n
 **Encryption:** everything is encrypted before it leaves (AES-256-GCM, in authenticated 1 MiB chunks, with the last chunk marked, so a truncated file is rejected). The random key is the **recovery key** (`mzk1-…`): the panel shows it once on the first save, and afterward only to someone who confirms their password.
 
 **Tests and alerts:**
+
 - **Test the connection** writes, reads back and deletes a file;
 - **Run now** makes a copy right away;
 - if a nightly copy fails, administrators get an email and Settings → Security flags it.
@@ -369,6 +374,7 @@ On the external storage, media are only ever added. Database copies beyond the n
 The clients use only `fetch` and `node:crypto`, with an in-house AWS Signature Version 4 implementation checked against Amazon's official example.
 
 **Restoring:**
+
 1. Download the folder with any tool (the service's console, Nextcloud, `rclone`).
 2. Decrypt it with `npx materialize decrypt <folder> --key mzk1-…`. In the folder of a site that still has its database, the key is read automatically; otherwise you can pass it with `MATERIALIZE_BACKUP_KEY`.
 3. Put the database back with `npx materialize restore`, and copy `media/` and `fonts/` into `.materialize/`.
