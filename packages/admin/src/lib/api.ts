@@ -221,16 +221,7 @@ export interface ArchiveSummary {
 }
 
 export type WpSource =
-  | 'title'
-  | 'slug'
-  | 'content'
-  | 'excerpt'
-  | 'date'
-  | 'featured'
-  | 'categories'
-  | 'tags'
-  | 'author'
-  | 'seo'
+  'title' | 'slug' | 'content' | 'excerpt' | 'date' | 'featured' | 'categories' | 'tags' | 'author' | 'seo'
 
 export interface WpTarget {
   collection: string

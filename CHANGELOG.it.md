@@ -4,6 +4,8 @@ Ogni versione, dalla più recente. Le novità in arrivo si scrivono sotto «Pros
 
 ## Prossima versione
 
+- **Librerie aggiornate.** 33 pacchetti passano all'ultima versione, tra cui l'editor di testo, il motore 3D, lo strumento per le immagini e le raccolte di icone, con oltre mille icone nuove. Le pagine mantengono il loro aspetto; solo l'icona «Invia» ha un disegno nuovo.
+
 ## 0.11.0 — 2026-12-30
 
 - **Da sapere se aggiorni.** Se cambi la password, i tuoi token di accesso vengono revocati: creane di nuovi per i programmi che li usano. Per scaricare un backup o l'archivio completo, attivare la verifica in due passaggi e togliere una passkey serve la password. Un token di accesso, o l'AI, non può più inviare una newsletter: si fa dal pannello. Le newsletter richiedono l'indirizzo del sito sul server (`MATERIALIZE_SITE_URL` o `site.url`). Le copie fuori dal server fatte da questa versione in poi si decifrano solo con questa versione o una più recente. Quelle di prima si leggono ancora. Su un VPS rilancia una volta il comando di installazione: da quel momento si aggiornano da soli anche Node.js e Caddy. Il sito non viene toccato. Con Cloudflare davanti a Caddy, `MATERIALIZE_TRUST_PROXY=2` non basta: a Caddy servono gli indirizzi di Cloudflare. La guida alla sicurezza dice come. Il nuovo `compose.yaml` ha una riga apposta e richiede Docker Compose 2.23.1 o più recente; quello che hai già continua a funzionare.

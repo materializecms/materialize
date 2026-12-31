@@ -11,32 +11,12 @@ import { t } from './t.ts'
 
 export type Breakpoint = 'desktop' | 'tablet' | 'mobile'
 export type ColorToken =
-  | 'bg'
-  | 'surface'
-  | 'text'
-  | 'muted'
-  | 'accent'
-  | 'onAccent'
-  | 'inverse'
-  | 'onInverse'
-  | 'border'
-  | 'line'
+  'bg' | 'surface' | 'text' | 'muted' | 'accent' | 'onAccent' | 'inverse' | 'onInverse' | 'border' | 'line'
 /** "dark" stays dark with light text whatever the theme, like a section over a photo. */
 export type Scheme = 'default' | 'surface' | 'inverse' | 'accent' | 'dark'
 export type TextStyle = 'display' | 'h1' | 'h2' | 'h3' | 'body' | 'small' | 'eyebrow' | 'logo' | 'button'
 export type Animation =
-  | 'none'
-  | 'fade'
-  | 'up'
-  | 'down'
-  | 'left'
-  | 'right'
-  | 'zoom'
-  | 'zoomout'
-  | 'blur'
-  | 'reveal'
-  | 'tilt'
-  | 'pop'
+  'none' | 'fade' | 'up' | 'down' | 'left' | 'right' | 'zoom' | 'zoomout' | 'blur' | 'reveal' | 'tilt' | 'pop'
 
 export interface Run {
   t: string

@@ -85,6 +85,7 @@ docker logs materialize
 ```
 
 **Il volume `/site`:**
+
 - contiene il sito intero, dai pacchetti ai contenuti;
 - gli aggiornamenti si installano dal pannello e restano nel volume;
 - se ricrei il container, anche da un'immagine più vecchia, il sito riparte dalla versione che aveva;
@@ -333,6 +334,7 @@ npm run bump patch  # nuova versione per tutti i pacchetti (patch, minor, major 
 ## Sicurezza
 
 Il pannello si protegge da solo:
+
 - limiti agli accessi falliti;
 - verifica in due passaggi e passkey;
 - di nuovo la password per scaricare i backup o cambiare il modo di entrare;
@@ -350,10 +352,12 @@ Hai trovato una vulnerabilità? Non aprire una issue: [SECURITY.md](SECURITY.md)
 ### Backup fuori dal server
 
 In Impostazioni → Backup, **Copia fuori dal server** manda ogni notte i backup su:
+
 - **S3 compatibile**: Amazon S3, Cloudflare R2, Backblaze B2, Hetzner Object Storage, Scaleway, OVH, Wasabi, DigitalOcean Spaces, MinIO…
 - **WebDAV**: Nextcloud, ownCloud, NAS Synology e QNAP, pCloud, kDrive…
 
 **Cosa va fuori:**
+
 - ogni notte l'ultima copia del database;
 - media e caratteri non ancora inviati: i file caricati non cambiano mai, quindi partono una volta sola.
 
@@ -362,6 +366,7 @@ Sullo spazio esterno i media si aggiungono soltanto. Le copie del database oltre
 **Cifratura:** tutto è cifrato prima di uscire (AES-256-GCM, a blocchi da 1 MiB autenticati, con l'ultimo blocco marcato, così un file troncato viene rifiutato). La chiave casuale è la **chiave di ripristino** (`mzk1-…`): il pannello la mostra una volta al primo salvataggio e poi solo a chi conferma la password.
 
 **Prova e avvisi:**
+
 - **Prova il collegamento** scrive, rilegge ed elimina un file;
 - **Esegui ora** fa subito una copia;
 - se una notte la copia non riesce, gli amministratori ricevono un'email e Impostazioni → Sicurezza lo segnala.
@@ -369,6 +374,7 @@ Sullo spazio esterno i media si aggiungono soltanto. Le copie del database oltre
 Per i client c'è solo `fetch` e `node:crypto`, con la firma AWS Signature Version 4 scritta in casa e verificata sull'esempio ufficiale di Amazon.
 
 **Ripristino:**
+
 1. Scarica la cartella con qualsiasi strumento (la console del servizio, Nextcloud, `rclone`).
 2. Decifrala con `npx materialize decrypt <cartella> --key mzk1-…`. Nella cartella di un sito che ha ancora il suo database la chiave si legge da sola; altrimenti si può passare con `MATERIALIZE_BACKUP_KEY`.
 3. Rimetti il database con `npx materialize restore`, e copia `media/` e `fonts/` in `.materialize/`.

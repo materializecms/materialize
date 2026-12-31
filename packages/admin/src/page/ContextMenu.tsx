@@ -3,8 +3,7 @@ import { createPortal } from 'react-dom'
 import { MenuItem, MenuSeparator } from '../components/ui.tsx'
 
 export type MenuEntry =
-  | { label: string; hint?: string; onClick: () => void; danger?: boolean; disabled?: boolean }
-  | 'separator'
+  { label: string; hint?: string; onClick: () => void; danger?: boolean; disabled?: boolean } | 'separator'
 
 /** A right-click menu at the pointer: closes on a choice, a click elsewhere, Esc or scrolling. */
 export function ContextMenu({
